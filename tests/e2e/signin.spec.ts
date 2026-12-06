@@ -78,7 +78,8 @@ async function wire(context: BrowserContext, sub: string, name: string): Promise
   await context.route(`${API}/**`, async (route) => {
     const r = route.request();
     const headers = Object.fromEntries(Object.entries(await r.allHeaders()).filter(([k]) => !k.startsWith(':')));
-    const body = ['GET', 'HEAD', 'OPTIONS'].includes(r.method()) ? undefined : (r.postDataBuffer() ?? undefined);
+    const raw = ['GET', 'HEAD', 'OPTIONS'].includes(r.method()) ? null : r.postDataBuffer();
+    const body = raw ? new Uint8Array(raw) : undefined;
     const res = await handle(new Request(r.url(), { method: r.method(), headers, body }), env);
     await route.fulfill({ status: res.status, headers: Object.fromEntries(res.headers), body: Buffer.from(await res.arrayBuffer()) });
   });
