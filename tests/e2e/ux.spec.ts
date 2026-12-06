@@ -42,7 +42,8 @@ function borderContrast(page: Page, selector: string) {
 }
 
 test('keyboard focus lands on a sensible control after renaming, deleting, undoing and going back to today', async ({ page }) => {
-  await page.clock.install();
+  // a fixed day: on 1 January "yesterday" is in another year, and the announcement then says the year too
+  await page.clock.install({ time: new Date('2026-12-20T10:00:00+09:00') });
   await page.goto('/nirvana/');
   await page.getByRole('button', { name: '編集', exact: true }).click();
   await expect(page.locator('#add-input')).toBeFocused(); // edit mode starts on the add field
@@ -75,11 +76,11 @@ test('keyboard focus lands on a sensible control after renaming, deleting, undoi
   const prev = page.getByRole('button', { name: '前の日' });
   await prev.focus();
   await page.keyboard.press('Enter');
-  await expect(announcer).toHaveText(/^昨日, \d+月\d+日\(.\)$/);
+  await expect(announcer).toHaveText('昨日, 12月19日(土)');
   await page.getByRole('button', { name: '今日に戻る' }).focus();
   await page.keyboard.press('Enter');
   await expect(prev).toBeFocused();
-  await expect(announcer).toHaveText(/^今日, \d+月\d+日\(.\)$/);
+  await expect(announcer).toHaveText('今日, 12月20日(日)');
   await prev.press('Enter');
   await prev.press('Enter');
   await expect(announcer).not.toHaveText(/^(今日|昨日)/);
@@ -124,6 +125,32 @@ test('a box ticked on the page before the app has loaded is kept', async ({ page
   await expect(page.locator('li.item').first()).toHaveClass(/checked/);
   await page.reload();
   await expect(page.getByRole('checkbox').first()).toBeChecked();
+  await expect(page.locator('.progress-count')).toHaveText('1 / 22 達成');
+});
+
+test('a returning visitor’s box ticked before the app has loaded is kept, unless the item has another text now', async ({ page }) => {
+  await page.addInitScript(() => {
+    if (localStorage.getItem('nirvana:v1:kv')) return;
+    // saved data (so the app renders from scratch), with 正思惟 (d02) renamed
+    localStorage.setItem('nirvana:v1:kv', JSON.stringify({ v: 1, e: [['i:d02', { t: '思いやりを持つ' }, 1000, 0]] }));
+  });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route(/\/assets\/index-[^/]+\.js$/, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await page.goto('/nirvana/', { waitUntil: 'commit' });
+  // the prerendered list (default texts) is shown after a moment
+  await expect(page.locator('label.check').first()).toBeVisible({ timeout: 10_000 });
+  await page.locator('label.check').nth(0).click();
+  await page.locator('label.check').nth(1).click();
+  release();
+  await expect(page.locator('li.item').nth(1)).toContainText('思いやりを持つ');
+  await expect(page.locator('li.item').first()).toHaveClass(/checked/);
+  await expect(page.locator('li.item').nth(1)).not.toHaveClass(/checked/);
+  await expect(page.locator('.progress-count')).toHaveText('1 / 22 達成');
+  await page.reload();
   await expect(page.locator('.progress-count')).toHaveText('1 / 22 達成');
 });
 
@@ -206,9 +233,30 @@ test('forced colours (Windows contrast themes) still show every state', async ({
   await page.emulateMedia({ forcedColors: 'active' });
   await page.goto('/nirvana/?view=history');
   const bg = (selector: string) => page.locator(selector).first().evaluate((e) => getComputedStyle(e).backgroundColor);
+  const colours = (selector: string) =>
+    page
+      .locator(selector)
+      .first()
+      .evaluate((e) => ({ background: getComputedStyle(e).backgroundColor, text: getComputedStyle(e).color }));
+  // the system's selection colours (and its page background), as this page computes them
+  const system = await page.evaluate(() => {
+    const probe = document.createElement('div');
+    probe.style.setProperty('forced-color-adjust', 'none');
+    document.body.append(probe);
+    const read = (background: string, text: string) => {
+      probe.style.backgroundColor = background;
+      probe.style.color = text;
+      return { background: getComputedStyle(probe).backgroundColor, text: getComputedStyle(probe).color };
+    };
+    const colours = { selection: read('Highlight', 'HighlightText'), page: read('Canvas', 'CanvasText') };
+    probe.remove();
+    return colours;
+  });
+  expect(system.selection.background).not.toBe(system.page.background);
 
-  // the selected tab is not just "a white pill on a white track" any more
-  expect(await bg('#tab-history')).not.toBe(await bg('#tab-check'));
+  // the selected tab is not just "a white pill on a white track" any more: it has the selection colours
+  expect(await colours('#tab-history')).toEqual(system.selection);
+  expect(await bg('#tab-check')).not.toBe(system.selection.background);
 
   // the level bars stay (drawn as a border, in the text colour) and grow with the level
   const bars = await page.locator('.cal-day').evaluateAll((els) =>
@@ -238,12 +286,14 @@ test('forced colours (Windows contrast themes) still show every state', async ({
   // the selected theme and the current language
   await page.locator('.topbar [aria-haspopup="dialog"]').click();
   await expect(page.getByRole('dialog')).toBeVisible();
-  expect(await bg('.seg.on')).not.toBe(await bg('.seg:not(.on)'));
+  expect(await colours('.seg.on')).toEqual(system.selection);
+  expect(await bg('.seg:not(.on)')).not.toBe(system.selection.background);
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toBeHidden();
   await page.locator('.lang-btn').click();
   await expect(page.locator('#lang-list')).toBeVisible();
-  expect(await bg('#lang-list a[aria-current="true"]')).not.toBe(await bg('#lang-list a:not([aria-current])'));
+  expect(await colours('#lang-list a[aria-current="true"]')).toEqual(system.selection);
+  expect(await bg('#lang-list a:not([aria-current])')).not.toBe(system.selection.background);
 });
 
 /** The area of the focused control that a person sees: for a checkbox, its box (the 1px input carries the focus). */
@@ -312,20 +362,40 @@ test('keyboard focus never ends up under the sticky top bar (WCAG 2.4.11)', asyn
 });
 
 test('English counts use singular and plural forms', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-12-20T10:00:00+09:00') });
   await page.goto('/nirvana/en/');
   await page.locator('label.check').first().click();
-  await page.getByRole('tab', { name: 'Review' }).click();
-  await expect(page.locator('.stat', { hasText: 'Current streak' }).locator('dd')).toHaveText('1 day');
-  await expect(page.locator('.stat', { hasText: 'Best streak' }).locator('dd')).toHaveText('1 day');
-  await expect(page.locator('#panel-history .hint')).toHaveText('Based on the 1 recorded day in the last 30 days');
+  const review = page.getByRole('tab', { name: 'Review' });
+  const current = page.locator('.stat', { hasText: 'Current streak' }).locator('dd');
+  const best = page.locator('.stat', { hasText: 'Best streak' }).locator('dd');
+  const basis = page.locator('#panel-history .hint');
+  await review.click();
+  await expect(current).toHaveText('1 day');
+  await expect(best).toHaveText('1 day');
+  await expect(basis).toHaveText('Based on the 1 recorded day in the last 30 days');
+
+  // and yesterday too
+  await page.getByRole('tab', { name: 'Check' }).click();
+  await page.getByRole('button', { name: 'Previous day' }).click();
+  await page.locator('label.check').first().click();
+  await review.click();
+  await expect(current).toHaveText('2 days');
+  await expect(best).toHaveText('2 days');
+  await expect(basis).toHaveText('Based on the 2 recorded days in the last 30 days');
 
   await page.locator('.topbar [aria-haspopup="dialog"]').click();
-  await page.locator('dialog.sheet input[type=file]').setInputFiles({
+  const file = page.locator('dialog.sheet input[type=file]');
+  const backup = (dates: string[]) => ({
     name: 'nirvana.json',
     mimeType: 'application/json',
-    buffer: Buffer.from(JSON.stringify({ app: 'nirvana', version: 1, entries: [['n:2026-11-01', 22, Date.now() - 5000]] })),
+    buffer: Buffer.from(
+      JSON.stringify({ app: 'nirvana', version: 1, entries: dates.map((d) => [`n:${d}`, 22, Date.parse('2026-12-20T09:00:00+09:00')]) }),
+    ),
   });
-  await expect(page.locator('.toast-msg', { hasText: 'Imported' })).toHaveText('Imported 1 entry');
+  await file.setInputFiles(backup(['2026-11-01']));
+  await expect(page.locator('.toast-msg', { hasText: 'Imported 1' })).toHaveText('Imported 1 entry');
+  await file.setInputFiles(backup(['2026-11-02', '2026-11-03']));
+  await expect(page.locator('.toast-msg', { hasText: 'Imported 2' })).toHaveText('Imported 2 entries');
 });
 
 test.describe('a visitor whose browser is in English, on the Korean page', () => {
@@ -348,6 +418,18 @@ test.describe('a visitor whose browser is in English, on the Korean page', () =>
     // and nothing overflows the narrow screen
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
+});
+
+test('the 404 page marks the language of each part of its message', async ({ page }) => {
+  await page.goto('/nirvana/404.html');
+  const parts = await page.locator('main p [lang]').evaluateAll((els) => els.map((e) => [e.getAttribute('lang'), e.textContent]));
+  expect(parts).toEqual([
+    ['ja', 'ページが見つかりません'],
+    ['en', 'Page not found'],
+    ['zh-CN', '页面未找到'],
+    ['ko', '페이지를 찾을 수 없습니다'],
+    ['vi', 'Không tìm thấy trang'],
+  ]);
 });
 
 test('text without layout (crawlers, extractors) keeps words apart; the source code and dark colours are declared', async ({ page }) => {
@@ -418,5 +500,89 @@ test.describe('One Tap', () => {
     await page.clock.runFor(5000);
     await expect.poll(() => page.evaluate(() => typeof (window as unknown as { google?: unknown }).google)).toBe('object');
     expect(await prompted(page)).toBe(0);
+    // closed without signing in: offered at the next pause, once a visit
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog')).toBeHidden();
+    await page.clock.runFor(5000);
+    expect(await prompted(page)).toBe(0);
+    await page.locator('label.check').first().click();
+    await page.clock.runFor(3500);
+    await expect.poll(() => prompted(page)).toBe(1);
+    await page.locator('label.check').nth(1).click();
+    await page.clock.runFor(5000);
+    expect(await prompted(page)).toBe(1);
+  });
+});
+
+test.describe('messages that stay until they are closed (undo, update)', () => {
+  /** How a control and the message stack overlap: the control's bottom against the stack's top (none: 0). */
+  const overlap = (page: Page, selector?: string) =>
+    page.evaluate((selector) => {
+      const el = (selector ? document.querySelector(selector) : document.activeElement) as HTMLElement | null;
+      const stack = document.querySelector('.toasts') as HTMLElement | null;
+      if (!el || el === document.body || !stack?.offsetHeight) return null;
+      const a = el.getBoundingClientRect();
+      const t = stack.getBoundingClientRect();
+      return Math.max(0, Math.round(a.bottom - t.top));
+    }, selector);
+
+  test('never cover the focused control, nor the last controls of the page', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 700 });
+    await page.goto('/nirvana/en/');
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    // a delete button low on the screen (clear of the focus margin), deleted from the keyboard: the next
+    // item takes its place, under the undo offer that appears at the same time
+    const del = page.getByRole('button', { name: /^Delete: / }).nth(6);
+    await del.evaluate((el) => window.scrollBy(0, el.getBoundingClientRect().bottom - (innerHeight - 30)));
+    await del.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.toast', { hasText: 'Deleted' })).toBeVisible();
+    await expect(page.locator(':focus')).toHaveClass('item-edit');
+    await expect.poll(() => overlap(page)).toBe(0);
+
+    // the end of the page has room for the messages: its last link can be scrolled clear of them
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await expect.poll(() => overlap(page, '.footer-langs a:last-child')).toBe(0);
+    await page.locator('.footer-langs a:last-child').focus();
+    expect(await overlap(page)).toBe(0);
+  });
+
+  test('closing one from the keyboard puts focus back where it came from', async ({ page }) => {
+    await page.goto('/nirvana/en/');
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    await page.getByRole('button', { name: /^Delete: Right View/ }).focus();
+    await page.keyboard.press('Enter');
+    const next = page.getByRole('button', { name: /^Edit: Right Intention/ });
+    await expect(next).toBeFocused();
+    await page.getByRole('button', { name: 'Dismiss' }).focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('.toast')).toHaveCount(0);
+    await expect(next).toBeFocused();
+  });
+
+  test('a message raised from the settings sheet is shown over it, where screen readers can reach it', async ({ page }) => {
+    await page.goto('/nirvana/en/');
+    await page.locator('.topbar [aria-haspopup="dialog"]').click();
+    const sheet = page.locator('dialog.sheet');
+    await expect(sheet).toBeVisible();
+    await sheet.locator('input[type=file]').setInputFiles({ name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('not a backup') });
+    // inside the modal sheet (the rest of the page is inert under it), and drawn on top (once the sheet,
+    // which it moves with, has slid in)
+    const message = sheet.getByRole('status').locator('.toast', { hasText: 'Couldn’t import' });
+    await expect(message).toBeVisible();
+    await expect
+      .poll(() =>
+        message.evaluate((t) => {
+          const r = t.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return !!hit && t.contains(hit) && r.bottom <= innerHeight;
+        }),
+      )
+      .toBe(true);
+    // with the sheet closed, the messages are on the page again
+    await page.keyboard.press('Escape');
+    await expect(sheet).toBeHidden();
+    await expect(page.locator('dialog .toasts')).toHaveCount(0);
+    await expect(page.locator('.toasts')).toHaveCount(1);
   });
 });

@@ -26,7 +26,7 @@ import {
 import { PREF_LANG, PREF_LANG_HINT, PREF_SESSION } from './lib/config';
 import { msUntilMidnight, todayKey } from './lib/date';
 import { useAnnouncer, useSubscription, useToasts } from './lib/hooks';
-import type { Change } from './lib/kv';
+import { type Change, MAX_ITEMS } from './lib/kv';
 import {
   addItem,
   buildModel,
@@ -57,11 +57,19 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: string }>;
 }
 
+/** A box ticked on the prerendered page before the app took over, and the text it was ticked under. */
+export interface EarlyTick {
+  id: string;
+  text: string;
+}
+
 export interface AppProps {
   lang: Lang;
   store: Store;
   /** server-side prerender: no browser APIs, no dates */
   ssr?: boolean;
+  /** boxes ticked on the prerendered page before the app took over (main.tsx) */
+  earlyTicks?: EarlyTick[];
 }
 
 function initialView(ssr: boolean): View {
@@ -69,7 +77,7 @@ function initialView(ssr: boolean): View {
   return new URLSearchParams(location.search).get('view') === 'history' ? 'history' : 'check';
 }
 
-export function App({ lang, store, ssr = false }: AppProps) {
+export function App({ lang, store, ssr = false, earlyTicks = [] }: AppProps) {
   const dict = DICTS[lang];
   const meta = langMeta(lang);
 
@@ -255,13 +263,11 @@ export function App({ lang, store, ssr = false }: AppProps) {
       try {
         const s = await exchangeCredential(credential);
         const previous = sync?.lastSub ?? null;
-        if (previous && previous !== s.sub) {
-          if (!confirm(dict.switchAccountConfirm)) {
-            void revokeSession(s.token, s.exp); // the session just created is not used
-            if (gsiLoaded()) window.google?.accounts?.id?.disableAutoSelect();
-            return;
-          }
-          store.markAllDirty();
+        // (merging: sync.start sends everything this device has to the other account)
+        if (previous && previous !== s.sub && !confirm(dict.switchAccountConfirm)) {
+          void revokeSession(s.token, s.exp); // the session just created is not used
+          if (gsiLoaded()) window.google?.accounts?.id?.disableAutoSelect();
+          return;
         }
         saveSession(s);
         sessionRef.current = s;
@@ -277,32 +283,39 @@ export function App({ lang, store, ssr = false }: AppProps) {
         } else show(dict.signInFailed);
       }
     },
-    [dict, meta.locale, show, store, sync],
+    [dict, meta.locale, show, sync],
   );
   const credentialRef = useRef(onCredential);
   credentialRef.current = onCredential;
 
+  /** Loads Google's script; `prompt`: then offers One Tap. Says whether it was offered ('sheet': not over the open sheet). */
   const ensureGsi = useCallback(
-    async (prompt: boolean) => {
-      if (sessionRef.current) return;
+    async (prompt: boolean): Promise<'shown' | 'sheet' | 'skipped'> => {
+      if (sessionRef.current) return 'skipped';
       setGsi((g) => (g === 'ready' ? g : 'loading'));
       try {
         const id = await loadGsi(meta.gsi);
         initGsi(id, (c) => void credentialRef.current(c), !wasSignedOut());
         setGsi('ready');
+        if (!prompt || sessionRef.current) return 'skipped';
         // not over the settings sheet, which shows Google's own button
-        if (prompt && !sessionRef.current && !sheetOpenRef.current) id.prompt();
+        if (sheetOpenRef.current) return 'sheet';
+        id.prompt();
+        return 'shown';
       } catch {
         setGsi('error');
+        return 'skipped';
       }
     },
     [meta.gsi],
   );
 
-  // One Tap: Google's script is loaded only once the visitor has used the page (keeps the first paint fast
-  // and quiet), and the prompt waits for a pause in their input instead of popping up mid-tap.
+  // One Tap, once a visit: Google's script is loaded only once the visitor has used the page (keeps the
+  // first paint fast and quiet), and the prompt waits for a pause in their input instead of popping up
+  // mid-tap. Never while the settings sheet is open: it waits for the next pause after it is closed.
+  const oneTap = useRef<'idle' | 'pending' | 'done'>('idle');
   useEffect(() => {
-    if (ssr || session || wasSignedOut()) return;
+    if (ssr || session || sheetOpen || wasSignedOut() || oneTap.current !== 'idle') return;
     const events = ['pointerdown', 'keydown', 'touchstart'] as const;
     let pause: ReturnType<typeof setTimeout> | undefined;
     const stop = () => {
@@ -313,12 +326,14 @@ export function App({ lang, store, ssr = false }: AppProps) {
       clearTimeout(pause);
       pause = setTimeout(() => {
         stop();
-        void ensureGsi(true);
+        oneTap.current = 'pending';
+        // the sheet opened while the script loaded: offered again once it is closed (this effect runs again then)
+        void ensureGsi(true).then((r) => (oneTap.current = r === 'sheet' ? 'idle' : 'done'));
       }, ONE_TAP_PAUSE_MS);
     };
     events.forEach((ev) => window.addEventListener(ev, onInput, { capture: true, passive: true }));
     return stop;
-  }, [ssr, session, ensureGsi]);
+  }, [ssr, session, sheetOpen, ensureGsi]);
 
   useEffect(() => {
     if (sheetOpen && !session) void ensureGsi(false);
@@ -386,14 +401,15 @@ export function App({ lang, store, ssr = false }: AppProps) {
     if (on && after && after.total > 0 && after.done >= after.total && done < total) show(dict.allDone);
   };
 
-  // A box ticked on the prerendered page before the app took over is ticked only in the DOM (hydration
-  // does not reconcile `checked`): it would look saved, and lose its tick at the next render. Record such
-  // ticks once, now that the store is subscribed to (that effect is declared above).
+  // A box ticked on the prerendered page before the app took over was ticked only in the DOM (hydration
+  // does not reconcile `checked`, and a render from scratch replaces it): it would look saved, and lose
+  // its tick. Record such ticks once, now that the store is subscribed to (that effect is declared above),
+  // for items still shown under the text the visitor ticked (the prerendered page has the default texts).
   useEffect(() => {
     if (ssr || !viewDate || !today) return;
-    for (const el of document.querySelectorAll<HTMLInputElement>('#panel-check .check-input:checked')) {
-      const id = el.closest<HTMLElement>('li[data-id]')?.dataset.id;
-      if (id && !checked.has(id) && model.items.some((i) => i.id === id)) toggleCheck(store, model, viewDate, id, true, today);
+    for (const { id, text } of earlyTicks) {
+      const shown = document.querySelector(`#panel-check li[data-id="${CSS.escape(id)}"] .item-text`)?.textContent;
+      if (shown === text && !checked.has(id) && model.items.some((i) => i.id === id)) toggleCheck(store, model, viewDate, id, true, today);
     }
   }, []);
 
@@ -410,7 +426,7 @@ export function App({ lang, store, ssr = false }: AppProps) {
           label: dict.undo,
           run: () => {
             const fromToast = !!document.activeElement?.closest('.toasts');
-            undoDelete(store, buildModel(store, dict), undo, todayKey());
+            if (undoDelete(store, buildModel(store, dict), undo, todayKey()) === 'full') show(fmt(dict.maxItems, { n: MAX_ITEMS }));
             // the toast and its focused button go away: continue on the restored item (or <main> in the history view)
             if (fromToast)
               requestAnimationFrame(() =>
@@ -520,6 +536,7 @@ export function App({ lang, store, ssr = false }: AppProps) {
     if (!s || !confirm(dict.deleteCloudConfirm)) return;
     try {
       await deleteCloudData(s.token);
+      // no account has this device's records now: the next sign-in sends them all (sync.start)
       sync?.stop(true);
       store.markAllDirty();
       signOutLocal('deleted');
@@ -556,6 +573,7 @@ export function App({ lang, store, ssr = false }: AppProps) {
   };
 
   // ---------------------------------------------------------------- render
+  const toastStack = <Toasts dict={dict} toasts={toasts} onDismiss={dismiss} onHold={hold} />;
   return (
     <>
       <Header
@@ -639,9 +657,12 @@ export function App({ lang, store, ssr = false }: AppProps) {
           onExport={exportData}
           onImport={(f) => void importData(f)}
           onReset={reset}
-        />
+        >
+          {sheetOpen && toastStack}
+        </SettingsSheet>
       )}
-      <Toasts dict={dict} toasts={toasts} onDismiss={dismiss} onHold={hold} />
+      {/* while the modal sheet is open the rest of the page is inert and under it: the toasts go into the sheet */}
+      {!sheetOpen && toastStack}
       <p class="sr-only" aria-live="polite">
         {announcement}
       </p>

@@ -1,4 +1,3 @@
-import { readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compareCodePoints, encodeValue, incomingWins } from '../../src/lib/kv';
@@ -7,6 +6,7 @@ import {
   DAILY_READ_LIMIT,
   DAILY_WRITE_LIMIT,
   DELETE_AT_ONCE,
+  deleteUser,
   housekeeping,
   MAX_BOOKKEEPING_WRITES,
   MAX_BYTES,
@@ -22,7 +22,7 @@ import { GOOGLE_JWKS_URL, resetGoogleKeyCache, verifyGoogleIdToken } from '../sr
 import worker, { handle } from '../src/index';
 import { accountTag, newClaims, renewClaims, SESSION_MAX_AGE_S, signSession, verifySession } from '../src/session';
 import type { Env, RateLimiter } from '../src/types';
-import { createTestD1 } from './d1';
+import { applyMigrations, createTestD1, MIGRATION_FILES } from './d1';
 
 const CLIENT_ID = 'test-client.apps.googleusercontent.com';
 const SECRET = 'x'.repeat(48);
@@ -172,8 +172,8 @@ describe('session tokens', () => {
 
 // ---------------------------------------------------------------- API
 
-function makeEnv(): Env & { DB: ReturnType<typeof createTestD1> } {
-  return { DB: createTestD1(), SESSION_SECRET: SECRET, GOOGLE_CLIENT_ID: CLIENT_ID, ALLOWED_ORIGINS: `${ORIGIN},http://localhost:4173` };
+function makeEnv(db = createTestD1()): Env & { DB: ReturnType<typeof createTestD1> } {
+  return { DB: db, SESSION_SECRET: SECRET, GOOGLE_CLIENT_ID: CLIENT_ID, ALLOWED_ORIGINS: `${ORIGIN},http://localhost:4173` };
 }
 
 /** Rows written to the database so far (what D1 bills, minus index entries). */
@@ -733,12 +733,12 @@ describe('API', () => {
       expect((await sync(env, a.token, null, entries(1000, i * 1000, at), at)).body.deferred).toBeUndefined();
     }
     const old = account(env, 'big');
-    expect(count(env, 'kv WHERE sub = ?', old.owner)).toBe(4000);
+    expect(count(env, 'kv WHERE owner = ?', old.owner)).toBe(4000);
     expect(JSON.stringify(env.DB.raw.prepare('SELECT * FROM kv LIMIT 5').all())).not.toContain('big');
 
     expect((await handle(req('DELETE', '/api/account', undefined, { Authorization: `Bearer ${a.token}` }), env, NOW)).status).toBe(200);
     expect((await sync(env, a.token, null, [])).status).toBe(401);
-    expect(count(env, 'kv WHERE sub = ?', old.owner)).toBe(4000 - DELETE_AT_ONCE);
+    expect(count(env, 'kv WHERE owner = ?', old.owner)).toBe(4000 - DELETE_AT_ONCE);
     expect(env.DB.raw.prepare('SELECT owner, since FROM purge').all()).toEqual([{ owner: old.owner, since: NOW }]);
 
     // created again right away: an empty account under a new owner
@@ -753,9 +753,45 @@ describe('API', () => {
     const runs: number[] = [];
     for (let run = 1; run <= 5; run++) runs.push(await housekeeping(env.DB, NOW + run * 3_600_000));
     expect(runs).toEqual([PURGE_PER_RUN, PURGE_PER_RUN, PURGE_PER_RUN, 0, 0]);
-    expect(count(env, 'kv WHERE sub = ?', old.owner)).toBe(0);
+    expect(count(env, 'kv WHERE owner = ?', old.owner)).toBe(0);
     expect(count(env, 'purge')).toBe(0);
     expect((await sync(env, a.token, null, [], NOW + 5 * 3_600_000)).body.changes).toEqual([['n:2020-01-01', 5, NOW + 2000]]);
+  });
+
+  it('requests that delete the account at the same time remove DELETE_AT_ONCE entries in all, charged once', async () => {
+    const env = makeEnv();
+    const day = 86_400_000;
+    const fill = async (sub: string) => {
+      const a = await signIn(env, sub, NOW - day);
+      for (let i = 0; i < 3; i++) {
+        const rows = Array.from({ length: 1000 }, (_, j) => [`n:${dayKey(Date.UTC(2020, 0, 1), i * 1000 + j)}`, 3, NOW - day]);
+        expect((await sync(env, a.token, null, rows, NOW - day)).body.deferred).toBeUndefined();
+      }
+      return a;
+    };
+    const charged = () => (env.DB.raw.prepare('SELECT quota_used FROM spent ORDER BY id').all() as { quota_used: number }[]).map((r) => r.quota_used);
+
+    // two batches that both run after their requests found the account: the second one changes nothing
+    await fill('first');
+    const first = account(env, 'first');
+    const tag = await accountTag('first', SECRET);
+    await deleteUser(env.DB, first, tag, NOW);
+    const written = totalChanges(env);
+    await deleteUser(env.DB, first, tag, NOW);
+    expect(totalChanges(env)).toBe(written);
+    expect(count(env, 'kv WHERE owner = ?', first.owner)).toBe(3000 - DELETE_AT_ONCE);
+    expect(env.DB.raw.prepare('SELECT owner FROM purge').all()).toEqual([{ owner: first.owner }]);
+    expect(charged()).toEqual([2 * DELETE_AT_ONCE + 6]);
+
+    // through the API: several requests with the same token at once
+    const b = await fill('second');
+    const second = account(env, 'second');
+    const auth = { Authorization: `Bearer ${b.token}` };
+    const answers = await Promise.all(Array.from({ length: 4 }, () => handle(req('DELETE', '/api/account', undefined, auth), env, NOW)));
+    expect(answers.map((r) => r.status)).toContain(200);
+    expect(count(env, 'kv WHERE owner = ?', second.owner)).toBe(3000 - DELETE_AT_ONCE);
+    expect(count(env, 'purge WHERE owner = ?', second.owner)).toBe(1);
+    expect(charged()).toEqual([2 * DELETE_AT_ONCE + 6, 2 * DELETE_AT_ONCE + 6]);
   });
 
   it('the hourly job also drops usage records of past days and sign-outs whose tokens have all expired', async () => {
@@ -878,12 +914,12 @@ describe('API', () => {
     await sync(env, a.token, null, [['c:2026-12-06:d01', 1, NOW]]);
     await sync(env, other.token, null, [['c:2026-12-06:d01', 1, NOW]]);
     const { owner } = account(env, 'user-a');
-    expect(count(env, 'kv WHERE sub = ?', owner)).toBe(1);
+    expect(count(env, 'kv WHERE owner = ?', owner)).toBe(1);
 
     const res = await handle(req('DELETE', '/api/account', undefined, { Authorization: `Bearer ${a.token}` }), env, NOW);
     expect(res.status).toBe(200);
     // a small account is removed at once: nothing is left for the hourly job
-    expect(count(env, 'kv WHERE sub = ?', owner)).toBe(0);
+    expect(count(env, 'kv WHERE owner = ?', owner)).toBe(0);
     expect(count(env, 'purge')).toBe(0);
     expect(count(env, "users WHERE sub = 'user-a'")).toBe(0);
     expect((await sync(env, a.token, null, [])).status).toBe(401);
@@ -899,14 +935,12 @@ describe('API', () => {
 
 describe('migrations', () => {
   it('0004 moves the entries of existing accounts under a random owner id', () => {
-    const dir = new URL('../migrations/', import.meta.url);
-    const files = readdirSync(dir).filter((f) => f.endsWith('.sql')).sort();
-    expect(files[3]).toBe('0004_owner_purge.sql');
+    expect(MIGRATION_FILES[3]).toBe('0004_owner_purge.sql');
     const db = new DatabaseSync(':memory:');
-    for (const f of files.slice(0, 3)) db.exec(readFileSync(new URL(f, dir), 'utf8'));
+    applyMigrations(db, 0, 3);
     db.exec(`INSERT INTO users (sub, gen, created_at, updated_at, key_count) VALUES ('sub-a', 1, 1, 1, 2), ('sub-b', 2, 2, 2, 1)`);
     db.exec(`INSERT INTO kv (sub, k, v, u, rev) VALUES ('sub-a', 'o', '[]', 1, 1), ('sub-a', 'n:2026-12-06', '3', 1, 1), ('sub-b', 'o', '[]', 1, 1), ('gone', 'o', '[]', 1, 1)`);
-    for (const f of files.slice(3)) db.exec(readFileSync(new URL(f, dir), 'utf8'));
+    applyMigrations(db, 3, 4);
     const users = db.prepare('SELECT sub, owner FROM users ORDER BY sub').all() as { sub: string; owner: string }[];
     expect(users.map((u) => u.owner)).toEqual([expect.stringMatching(/^[0-9a-f]{32}$/), expect.stringMatching(/^[0-9a-f]{32}$/)]);
     expect(users[0]!.owner).not.toBe(users[1]!.owner);
@@ -918,6 +952,89 @@ describe('migrations', () => {
         { sub: users[1]!.owner, k: 'o' },
       ].sort((x, y) => (x.sub + x.k < y.sub + y.k ? -1 : 1)),
     );
+  });
+});
+
+describe('migration 0005', () => {
+  it('is the last one, and renames the column that holds the owner of an entry', () => {
+    expect(MIGRATION_FILES.at(-1)).toBe('0005_kv_owner.sql');
+    const db = createTestD1().raw;
+    const columns = (db.prepare("SELECT name FROM pragma_table_info('kv')").all() as { name: string }[]).map((c) => c.name);
+    expect(columns).toEqual(['owner', 'k', 'v', 'u', 'rev']);
+    expect(db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'kv_sub_rev'").get()).toEqual({ sql: 'CREATE INDEX kv_sub_rev ON kv (owner, rev, k)' });
+  });
+
+  it('Workers from before it write nothing on the new schema', () => {
+    const db = createTestD1().raw;
+    db.exec(`INSERT INTO users (sub, gen, created_at, updated_at, owner) VALUES ('sub-a', 1, 1, 1, 'owner-a')`);
+    const before = (db.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
+    // the Worker that 0005 replaces keeps entries under kv.sub
+    expect(() => db.prepare('SELECT k, v, u FROM kv WHERE sub = ?1 AND k IN (SELECT value FROM json_each(?2))').all('owner-a', '["o"]')).toThrow(/no such column: sub/);
+    expect(() => db.prepare("INSERT INTO kv (sub, k, v, u, rev) VALUES ('owner-a', 'o', '[]', 1, 1)").run()).toThrow(/sub/);
+    expect(() => db.prepare("DELETE FROM kv WHERE sub = 'owner-a'").run()).toThrow(/no such column: sub/);
+    // one from before 0004 creates accounts without an owner
+    expect(() =>
+      db
+        .prepare(
+          `INSERT INTO users (sub, gen, rev, created_at, updated_at, quota_day, quota_used, read_day, read_used)
+           SELECT 'sub-b', 2, 0, 2, 2, '', 0, '', 0 FROM (SELECT 1) WHERE true ON CONFLICT (sub) DO NOTHING`,
+        )
+        .run(),
+    ).toThrow(/users.owner is required/);
+    expect((db.prepare('SELECT total_changes() AS n').get() as { n: number }).n).toBe(before);
+  });
+
+  it('this Worker writes nothing on the schema from before it', async () => {
+    const env = makeEnv(createTestD1(4));
+    const a = await signIn(env);
+    env.DB.raw.exec(`INSERT INTO purge (owner, since) VALUES ('gone', 1)`);
+    env.DB.raw.exec(`INSERT INTO kv (sub, k, v, u, rev) VALUES ('gone', 'o', '[]', 1, 1)`);
+    // (total_changes() also counts what a failed batch rolled back: compare the tables instead)
+    const tables = () => ['users', 'kv', 'purge', 'spent', 'revoked'].map((t) => env.DB.raw.prepare(`SELECT * FROM ${t}`).all());
+    const before = JSON.stringify(tables());
+    expect((await sync(env, a.token, null, [['c:2026-12-06:d01', 1, NOW]])).status).toBe(500);
+    expect((await sync(env, a.token, null, [])).status).toBe(500);
+    expect((await handle(req('DELETE', '/api/account', undefined, { Authorization: `Bearer ${a.token}` }), env, NOW)).status).toBe(500);
+    await expect(housekeeping(env.DB, NOW)).rejects.toThrow(/owner/);
+    expect(JSON.stringify(tables())).toBe(before);
+    // once it is applied, the same requests work
+    applyMigrations(env.DB.raw, 4);
+    expect((await sync(env, a.token, null, [['c:2026-12-06:d01', 1, NOW]])).body.changes).toEqual([]);
+    expect(await housekeeping(env.DB, NOW)).toBe(1);
+  });
+
+  it('repairs what a Worker from before 0004 could do while 0004 was deployed, and nothing else', async () => {
+    const env = makeEnv(createTestD1(4));
+    const db = env.DB.raw;
+    // sub-a pushed through the old Worker (an entry under its Google id, counted as a new key);
+    // sub-c was created by it (no owner) and then stored entries under ''; an account deleted by it
+    // left its entries without a purge row; sub-d was not touched
+    db.exec(`INSERT INTO users (sub, gen, created_at, updated_at, owner, key_count, bytes_used) VALUES
+      ('sub-a', 1, 100, 100, 'owner-a', 3, 999), ('sub-c', 2, 200, 200, '', 1, 50), ('sub-d', 3, 300, 300, 'owner-d', 1, 3)`);
+    db.exec(`INSERT INTO kv (sub, k, v, u, rev) VALUES
+      ('owner-a', 'o', '[]', 1, 1), ('owner-a', 'i:x1', '{"t":"a"}', 1, 1), ('sub-a', 'i:x1', '{"t":"b"}', 2, 2),
+      ('', 'o', '["x"]', 1, 1), ('owner-gone', 'o', '[]', 1, 1), ('owner-d', 'o', '[]', 1, 1)`);
+    db.exec(`INSERT INTO purge (owner, since) VALUES ('owner-gone', 5)`);
+    applyMigrations(db, 4);
+
+    const users = db.prepare('SELECT sub, owner, created_at, key_count, bytes_used FROM users ORDER BY sub').all();
+    expect(users).toEqual([
+      // a new epoch: its devices start over and send their records again, under its owner
+      { sub: 'sub-a', owner: 'owner-a', created_at: 101, key_count: 2, bytes_used: 'o[]i:x1{"t":"a"}'.length },
+      { sub: 'sub-c', owner: expect.stringMatching(/^[0-9a-f]{32}$/), created_at: 201, key_count: 0, bytes_used: 0 },
+      { sub: 'sub-d', owner: 'owner-d', created_at: 300, key_count: 1, bytes_used: 3 },
+    ]);
+    // entries of no account are queued for the hourly job (a deletion already queued keeps its place)
+    const purge = db.prepare('SELECT owner, since FROM purge ORDER BY owner').all() as { owner: string; since: number }[];
+    expect(purge.map((p) => p.owner)).toEqual(['', 'owner-gone', 'sub-a']);
+    expect(purge[1]!.since).toBe(5);
+    expect(await housekeeping(env.DB, NOW)).toBe(3);
+    expect(db.prepare('SELECT owner, k FROM kv ORDER BY owner, k').all()).toEqual([
+      { owner: 'owner-a', k: 'i:x1' },
+      { owner: 'owner-a', k: 'o' },
+      { owner: 'owner-d', k: 'o' },
+    ]);
+    expect(count(env, 'purge')).toBe(0);
   });
 });
 

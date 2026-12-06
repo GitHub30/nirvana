@@ -185,6 +185,102 @@ describe('a device whose storage is full', () => {
     expect(onDisk().cursor).toEqual(inTab(dev.engine));
   });
 
+  /** A device whose saves of the store fail while `full` (other, smaller writes still fit). */
+  function fullDevice(m: Awaited<ReturnType<typeof load>>, env: ReturnType<typeof server>['env']) {
+    const disk = { full: false };
+    const setItem = mem.setItem.bind(mem);
+    mem.setItem = (k: string, v: string) => {
+      if (disk.full && k === m.STORAGE_KEY) throw new DOMException('quota', 'QuotaExceededError');
+      setItem(k, v);
+    };
+    const signIn = async (sub: string) => {
+      const gen = (await m.db.upsertUser(env.DB, sub, `tag:${sub}`, Date.now()))!;
+      const token = await m.session.signSession(m.session.newClaims(sub, gen, Date.now()), SECRET);
+      return { token, exp: Date.now() + 30 * DAY, sub, user: { name: 'T' } };
+    };
+    const boot = (session: () => Awaited<ReturnType<typeof signIn>>) => {
+      const store = new m.Store(mem);
+      store.load();
+      m.model.seedDefaults(store);
+      const engine = new m.SyncEngine(store, { getSession: session, onSession: () => {}, onUnauthorized: () => {} });
+      return { store, engine };
+    };
+    const inCloud = (sub: string, k: string) => {
+      const row = env.DB.raw.prepare('SELECT kv.v FROM kv JOIN users ON kv.owner = users.owner WHERE users.sub = ? AND kv.k = ?').get(sub, k) as { v: string } | undefined;
+      return row?.v;
+    };
+    return { disk, signIn, boot, inCloud };
+  }
+
+  it('cloud data deleted while the storage is full: the copy created again still gets everything after a reload', async () => {
+    const m = await load();
+    const { env } = server(m);
+    const { disk, signIn, boot, inCloud } = fullDevice(m, env);
+    let sess = await signIn('u1');
+    let dev = boot(() => sess);
+    dev.store.set('i:d01', { t: 'mine' });
+    dev.engine.start(sess);
+    await dev.engine.syncNow();
+    vi.advanceTimersByTime(250);
+    expect(inCloud('u1', 'i:d01')).toBe('{"t":"mine"}');
+    expect(dev.store.hasDirty()).toBe(false);
+
+    // as the app deletes the cloud data: the marks to send everything again cannot be saved
+    disk.full = true;
+    const res = await m.worker.handle(new Request(`${m.API_BASE}/api/account`, { method: 'DELETE', headers: { Authorization: `Bearer ${sess.token}` } }), env, Date.now());
+    expect(res.status).toBe(200);
+    dev.engine.stop(true);
+    dev.store.markAllDirty();
+    vi.advanceTimersByTime(250);
+
+    // after a reload, signing in again creates the account again
+    dev = boot(() => sess);
+    expect(dev.store.hasDirty()).toBe(false);
+    sess = await signIn('u1');
+    dev.engine.start(sess);
+    await dev.engine.syncNow();
+    expect(inCloud('u1', 'i:d01')).toBe('{"t":"mine"}');
+  });
+
+  it('switching accounts while the storage is full: the other account gets everything even if the first upload is interrupted', async () => {
+    const m = await load();
+    const { env, state } = server(m);
+    const { disk, signIn, boot, inCloud } = fullDevice(m, env);
+    let sess = await signIn('u1');
+    let dev = boot(() => sess);
+    dev.store.set('i:d01', { t: 'mine' });
+    dev.engine.start(sess);
+    await dev.engine.syncNow();
+    vi.advanceTimersByTime(250);
+    expect(dev.store.hasDirty()).toBe(false);
+
+    // signed out, then signed in with another account (the user agreed to merge); the upload fails
+    disk.full = true;
+    dev.engine.stop(false);
+    sess = await signIn('u2');
+    state.refuse = 'offline';
+    dev.engine.start(sess);
+    await dev.engine.syncNow();
+    vi.advanceTimersByTime(250);
+    expect(inCloud('u2', 'i:d01')).toBeUndefined();
+
+    // after a reload the device is still with u2, and sends it everything
+    state.refuse = null;
+    dev = boot(() => sess);
+    expect(dev.store.hasDirty()).toBe(false);
+    expect(dev.engine.lastSub).toBe('u2');
+    expect(dev.engine.hasPending()).toBe(true);
+    dev.engine.start(sess);
+    await dev.engine.syncNow();
+    expect(inCloud('u2', 'i:d01')).toBe('{"t":"mine"}');
+    // with room again, what is left to send is on disk with the store, and the marker is dropped
+    disk.full = false;
+    dev.store.set('n:2026-12-06', 22);
+    await dev.engine.syncNow();
+    expect(JSON.parse(mem.getItem(m.PREF_SYNC)!)).not.toHaveProperty('resend');
+    expect(new m.SyncEngine(new m.Store(mem), { getSession: () => sess, onSession: () => {}, onUnauthorized: () => {} }).hasPending()).toBe(false);
+  });
+
   it('storage that is already full when the app starts is still read, and saving says it failed', async () => {
     mem.setItem('nirvana:v1:kv', JSON.stringify({ v: 1, e: [['i:d01', { t: 'saved earlier' }, REAL - DAY, 0]] }));
     mem.setItem('nirvana:session', JSON.stringify({ token: 'v1.a.b', exp: REAL + DAY, sub: 'u1', user: { name: 'T' } }));

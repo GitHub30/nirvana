@@ -1362,8 +1362,13 @@ textarea.input {
   }
 }
 
+/* while the sheet is open the toasts are shown over it (App.tsx): the same room for them as on the page */
+.sheet {
+  scroll-padding-bottom: calc(var(--toasts-h, 0px) + 24px + var(--safe-bottom));
+}
+
 .sheet-inner {
-  padding: 8px 20px calc(24px + var(--safe-bottom));
+  padding: 8px 20px calc(24px + var(--safe-bottom) + var(--toasts-h, 0px));
 }
 
 .sheet-head {
@@ -1511,9 +1516,14 @@ textarea.input {
 }
 
 /* ============================================================ toasts */
-/* focus scrolling keeps the focused control above the toast stack (--toasts-h is set by Toasts.tsx) */
+/* focus scrolling keeps the focused control above the toast stack (--toasts-h is set by Toasts.tsx),
+   and the end of the page has room for that, so the last controls can be scrolled clear of it too */
 html {
   scroll-padding-bottom: calc(var(--toasts-h, 0px) + 24px + var(--safe-bottom));
+}
+
+body {
+  padding-bottom: var(--toasts-h, 0px);
 }
 
 .toasts {

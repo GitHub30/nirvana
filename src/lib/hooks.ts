@@ -82,13 +82,21 @@ export function useAnnouncer() {
   return { message, announce };
 }
 
-/** Keeps a CSS custom property on <html> at an element's current height in px (sticky bars, toasts). */
-export function useHeightVar(ref: { current: HTMLElement | null }, name: string) {
+/**
+ * Keeps a CSS custom property on <html> at an element's current height in px (sticky bars, toasts);
+ * `onResize` runs once the new height is set.
+ */
+export function useHeightVar(ref: { current: HTMLElement | null }, name: string, onResize?: (el: HTMLElement) => void) {
+  const resized = useRef(onResize);
+  resized.current = onResize;
   useEffect(() => {
     const el = ref.current;
     if (!el || typeof ResizeObserver !== 'function') return;
     const root = document.documentElement.style;
-    const ro = new ResizeObserver(() => root.setProperty(name, `${el.offsetHeight}px`));
+    const ro = new ResizeObserver(() => {
+      root.setProperty(name, `${el.offsetHeight}px`);
+      resized.current?.(el);
+    });
     ro.observe(el);
     return () => {
       ro.disconnect();

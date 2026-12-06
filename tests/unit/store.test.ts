@@ -190,6 +190,44 @@ describe('Store', () => {
     expect(after.get('n:2026-12-06')).toBe(3);
   });
 
+  it('reports a save that keeps failing again only when a new edit of this device cannot be saved', () => {
+    class Full extends MemoryStorage {
+      full = true;
+      override setItem(key: string, value: string): void {
+        if (this.full && key === STORAGE_KEY) throw new DOMException('quota', 'QuotaExceededError');
+        super.setItem(key, value);
+      }
+    }
+    const storage = new Full();
+    const s = new Store(storage);
+    const errors: unknown[] = [];
+    s.onError = (e) => errors.push(e);
+    s.load();
+    s.applyRemote([['c:2026-12-05:d01', 1, 1000]]);
+    expect(s.flush()).toBe(false);
+    expect(errors).toHaveLength(1); // saving started to fail
+    // retried by every sync while nothing changes here, or with data pulled from the server
+    expect(s.flush()).toBe(false);
+    s.applyRemote([['c:2026-12-05:d02', 1, 1000]]);
+    s.markAllDirty();
+    expect(s.flush()).toBe(false);
+    expect(errors).toHaveLength(1);
+    // an edit of this device, or an import, that cannot be saved
+    s.set('n:2026-12-06', 3);
+    expect(s.flush()).toBe(false);
+    expect(errors).toHaveLength(2);
+    s.applyRemote([['i:x', { t: 'imported' }, 1000]], { markDirty: true });
+    expect(s.flush()).toBe(false);
+    expect(errors).toHaveLength(3);
+    // once a save succeeds, the next failure is reported again
+    storage.full = false;
+    expect(s.flush()).toBe(true);
+    storage.full = true;
+    s.applyRemote([['c:2026-12-05:d03', 1, 1000]]);
+    expect(s.flush()).toBe(false);
+    expect(errors).toHaveLength(4);
+  });
+
   it('notifies subscribers', () => {
     const s = new Store(null);
     const fn = vi.fn();

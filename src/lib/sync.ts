@@ -32,6 +32,12 @@ interface Persisted {
   /** keys the server did not store because the account's storage is full: not sent again before heldUntil */
   held?: string[];
   heldUntil?: number;
+  /**
+   * Everything this device has is still to be sent to this account (it was never synced with it, or
+   * the cloud copy was deleted). Saved with the account, and dropped only by a state saved after the
+   * store's pending marks reached disk: a full storage cannot lose them.
+   */
+  resend?: true;
 }
 
 interface SyncResponse {
@@ -117,7 +123,7 @@ export class SyncEngine {
    * holds, and a reload pulls it again from the state on disk.
    */
   private persisted: Persisted | null = readJson<Persisted>(PREF_SYNC);
-  /** saved before the server sent epochs: everything is sent again once (see the constructor) */
+  /** everything is to be marked pending before the next request (see `resend` and the constructor) */
   private resendAll = false;
 
   constructor(
@@ -131,7 +137,7 @@ export class SyncEngine {
     else if (p && p.epoch === undefined && p.cursor[0] > 0) {
       this.persisted = { ...p, cursor: [0, ''] };
       this.resendAll = true;
-    }
+    } else if (p?.resend) this.resendAll = true;
     if (typeof this.persisted?.offset === 'number') store.setClockOffset(this.persisted.offset);
   }
 
@@ -165,13 +171,18 @@ export class SyncEngine {
     clearTimeout(this.timer);
   }
 
-  /** Called after sign-in. Switching accounts restarts from an empty cursor. */
+  /**
+   * Called after sign-in. An account this device has not synced with (another one, or none since
+   * the cloud data was deleted) gets everything this device has, from an empty cursor.
+   */
   start(session: Session): void {
     this.cancel();
     if (!this.persisted || this.persisted.sub !== session.sub) {
       this.retryAt = 0;
-      this.resendAll = false; // another account: the store is marked to send everything to it anyway
-      this.save({ sub: session.sub, cursor: [0, ''], lastSync: null, ...(this.persisted?.offset !== undefined ? { offset: this.persisted.offset } : {}) });
+      this.resendAll = false;
+      this.store.markAllDirty();
+      const offset = this.persisted?.offset;
+      this.save({ sub: session.sub, cursor: [0, ''], lastSync: null, resend: true, ...(offset !== undefined ? { offset } : {}) });
     }
     this.state = { status: 'idle', lastSync: this.persisted!.lastSync };
     this.failures = 0;
@@ -208,7 +219,7 @@ export class SyncEngine {
   hasPending(): boolean {
     const p = this.persisted;
     if (!p || (p.pausedUntil ?? 0) > this.store.now()) return false;
-    return this.store.hasDirty(this.held(p));
+    return this.resendAll || this.store.hasDirty(this.held(p));
   }
 
   /**
@@ -293,6 +304,8 @@ export class SyncEngine {
         }
 
         const next: Persisted = { ...p, cursor: data.cursor, lastSync: Date.now() };
+        // reaches disk only with the store's marks (below): from then on the marks say what is left to send
+        delete next.resend;
         if (typeof data.epoch === 'number') next.epoch = data.epoch;
         const rtt = Date.now() - sent;
         if (typeof data.now === 'number' && rtt >= 0 && rtt <= MAX_OFFSET_RTT_MS) {

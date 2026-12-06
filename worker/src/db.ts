@@ -45,7 +45,7 @@ export type Cursor = [rev: number, key: string];
 
 export interface User {
   gen: number;
-  /** the id the account's entries are stored under (kv.sub) */
+  /** the id the account's entries are stored under (kv.owner) */
   owner: string;
   rev: number;
   /** identifies this incarnation of the account: it changes when the account is deleted and created again */
@@ -117,7 +117,7 @@ export function getUser(db: D1Database, sub: string, sid: string): Promise<User 
 export async function currentRows(db: D1Database, owner: string, keys: string[]): Promise<Map<string, { v: string; u: number }>> {
   if (!keys.length) return new Map();
   const { results } = await db
-    .prepare('SELECT k, v, u FROM kv WHERE sub = ?1 AND k IN (SELECT value FROM json_each(?2))')
+    .prepare('SELECT k, v, u FROM kv WHERE owner = ?1 AND k IN (SELECT value FROM json_each(?2))')
     .bind(owner, JSON.stringify(keys))
     .all<{ k: string; v: string; u: number }>();
   return new Map(results.map((r) => [r.k, { v: r.v, u: r.u }]));
@@ -162,7 +162,7 @@ export async function push(db: D1Database, user: { sub: string; gen: number; own
              coalesce(sum(length(CAST(j.value ->> 1 AS BLOB))
                + CASE WHEN kv.k IS NULL THEN length(CAST(j.value ->> 0 AS BLOB)) ELSE -length(CAST(kv.v AS BLOB)) END), 0) AS bytes
            FROM json_each(?4) AS j
-           LEFT JOIN kv ON kv.sub = ?11 AND kv.k = j.value ->> 0
+           LEFT JOIN kv ON kv.owner = ?11 AND kv.k = j.value ->> 0
            WHERE kv.k IS NULL OR j.value ->> 2 > kv.u OR (j.value ->> 2 = kv.u AND j.value ->> 1 > kv.v)
          ) AS d
          WHERE users.sub = ?1 AND users.gen = ?7 AND users.owner = ?11
@@ -174,11 +174,11 @@ export async function push(db: D1Database, user: { sub: string; gen: number; own
       .bind(user.sub, day, plan.reads, JSON.stringify(plan.rows), id, nowMs, user.gen, DAILY_WRITE_LIMIT, MAX_KEYS, MAX_BYTES, user.owner),
     db
       .prepare(
-        `INSERT INTO kv (sub, k, v, u, rev)
+        `INSERT INTO kv (owner, k, v, u, rev)
          SELECT users.owner, j.value ->> 0, j.value ->> 1, j.value ->> 2, users.rev
          FROM json_each(?2) AS j, users
          WHERE users.sub = ?1 AND users.push_id = ?3
-         ON CONFLICT (sub, k) DO UPDATE SET v = excluded.v, u = excluded.u, rev = excluded.rev
+         ON CONFLICT (owner, k) DO UPDATE SET v = excluded.v, u = excluded.u, rev = excluded.rev
          WHERE excluded.u > kv.u OR (excluded.u = kv.u AND excluded.v > kv.v)`,
       )
       .bind(user.sub, JSON.stringify(plan.rows), id),
@@ -216,7 +216,7 @@ export async function pull(
   below = Number.MAX_SAFE_INTEGER,
 ): Promise<{ rows: { k: string; v: string; u: number; rev: number }[]; more: boolean }> {
   const { results } = await db
-    .prepare('SELECT k, v, u, rev FROM kv WHERE sub = ?1 AND (rev, k) > (?2, ?3) AND rev < ?5 ORDER BY rev, k LIMIT ?4')
+    .prepare('SELECT k, v, u, rev FROM kv WHERE owner = ?1 AND (rev, k) > (?2, ?3) AND rev < ?5 ORDER BY rev, k LIMIT ?4')
     .bind(owner, cursor[0], cursor[1], PULL_LIMIT + 1, below)
     .all<{ k: string; v: string; u: number; rev: number }>();
   const more = results.length > PULL_LIMIT;
@@ -270,6 +270,8 @@ export async function revokeSession(
  * once, DELETE_AT_ONCE of them are removed now and the hourly job removes the rest (`purge`).
  * What the account spent today, plus what the deletion writes now, is kept under `tag` until the
  * day is over, so an account created again the same day starts from there (see upsertUser).
+ * Every statement only acts while the account row is there, so of requests that delete the
+ * account at the same time only one removes (and is charged for) anything.
  */
 export async function deleteUser(db: D1Database, user: { sub: string; gen: number; owner: string }, tag: string, nowMs: number): Promise<void> {
   const day = utcDay(nowMs);
@@ -288,19 +290,21 @@ export async function deleteUser(db: D1Database, user: { sub: string; gen: numbe
     db
       .prepare('INSERT INTO purge (owner, since) SELECT owner, ?3 FROM users WHERE sub = ?1 AND gen = ?2 ON CONFLICT (owner) DO NOTHING')
       .bind(user.sub, user.gen, nowMs),
+    db
+      .prepare(
+        `DELETE FROM kv WHERE owner = ?1 AND k IN (SELECT k FROM kv WHERE owner = ?1 LIMIT ?2)
+           AND EXISTS (SELECT 1 FROM users WHERE sub = ?3 AND gen = ?4 AND owner = ?1)`,
+      )
+      .bind(user.owner, DELETE_AT_ONCE, user.sub, user.gen),
     db.prepare('DELETE FROM users WHERE sub = ?1 AND gen = ?2').bind(user.sub, user.gen),
-    ...purgeStatements(db, user.owner, DELETE_AT_ONCE),
+    purgeDone(db, user.owner),
     db.prepare('DELETE FROM spent WHERE day < ?1').bind(day),
   ]);
 }
 
-/** Removes up to `limit` entries of a deleted account, and its purge row once none are left. */
-function purgeStatements(db: D1Database, owner: string, limit: number) {
-  return [
-    db.prepare('DELETE FROM kv WHERE sub = ?1 AND k IN (SELECT k FROM kv WHERE sub = ?1 LIMIT ?2) RETURNING k').bind(owner, limit),
-    db.prepare('DELETE FROM purge WHERE owner = ?1 AND NOT EXISTS (SELECT 1 FROM kv WHERE sub = ?1)').bind(owner),
-  ];
-}
+/** Drops the purge row of a deleted account once none of its entries are left. */
+const purgeDone = (db: D1Database, owner: string) =>
+  db.prepare('DELETE FROM purge WHERE owner = ?1 AND NOT EXISTS (SELECT 1 FROM kv WHERE owner = ?1)').bind(owner);
 
 /**
  * The hourly job: removes up to PURGE_PER_RUN entries of deleted accounts (oldest deletion
@@ -317,7 +321,12 @@ export async function housekeeping(db: D1Database, nowMs: number): Promise<numbe
   for (let round = 0; round < 100 && removed < PURGE_PER_RUN; round++) {
     const next = await db.prepare('SELECT owner FROM purge ORDER BY since, owner LIMIT 1').first<{ owner: string }>();
     if (!next) break;
-    const [gone] = await db.batch<{ k: string }>(purgeStatements(db, next.owner, PURGE_PER_RUN - removed));
+    const [gone] = await db.batch<{ k: string }>([
+      db
+        .prepare('DELETE FROM kv WHERE owner = ?1 AND k IN (SELECT k FROM kv WHERE owner = ?1 LIMIT ?2) RETURNING k')
+        .bind(next.owner, PURGE_PER_RUN - removed),
+      purgeDone(db, next.owner),
+    ]);
     removed += gone?.results.length ?? 0;
   }
   return removed;

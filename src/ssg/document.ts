@@ -404,9 +404,20 @@ export function renderLlmsFull(buildDate: string): string {
   return out.join('\n');
 }
 
+/** "Page not found" in each language of the site (the 404 page is the same for all of them). */
+const NOT_FOUND: Record<Lang, string> = {
+  ja: 'ページが見つかりません',
+  en: 'Page not found',
+  zh: '页面未找到',
+  ko: '페이지를 찾을 수 없습니다',
+  vi: 'Không tìm thấy trang',
+};
+
 export function render404(assets: BuildAssets): string {
   const policy = csp([]);
   const links = LANGS.map((l) => `<li><a href="${langPath(l.code)}" hreflang="${l.tag}" lang="${l.tag}">${esc(l.native)}</a></li>`).join('');
+  // each part marked with its language, so it is read with the right voice (WCAG 3.1.2)
+  const message = LANGS.map((l) => `<span lang="${l.tag}">${esc(NOT_FOUND[l.code])}</span>`).join(' / ');
   return `<!doctype html>
 <html lang="ja">
 <head>
@@ -421,7 +432,7 @@ export function render404(assets: BuildAssets): string {
 <body>
 <main class="about" id="main">
 <h1>404</h1>
-<p>ページが見つかりません / Page not found / 页面未找到 / 페이지를 찾을 수 없습니다 / Không tìm thấy trang</p>
+<p>${message}</p>
 <ul class="lang-links">${links}</ul>
 </main>
 </body>

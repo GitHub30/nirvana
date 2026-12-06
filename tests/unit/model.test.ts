@@ -19,7 +19,7 @@ import {
   toggleCheck,
   undoDelete,
 } from '../../src/lib/model';
-import { ID_RE } from '../../src/lib/kv';
+import { ID_RE, MAX_ITEMS } from '../../src/lib/kv';
 import { Store } from '../../src/lib/store';
 
 const ja = DICTS.ja;
@@ -192,6 +192,60 @@ describe('day totals', () => {
     m = buildModel(s, ja);
     expect(m.items[0]!.id).toBe('d01');
     expect(dayStat(m, TODAY, TODAY)).toEqual({ done: 2, total: 22, rate: 2 / 22 });
+  });
+
+  it('a late undo keeps what changed since: moves, other undos, and an item restored elsewhere', () => {
+    const ids = (s: Store) => buildModel(s, ja).items.map((i) => i.id);
+    // moved after the deletion: the move stays, the item goes back to the top
+    let s = fresh();
+    const first = deleteItem(s, buildModel(s, ja), 'd01', TODAY)!;
+    moveItem(s, buildModel(s, ja), 0, 1);
+    expect(ids(s).slice(0, 3)).toEqual(['d03', 'd02', 'd04']);
+    expect(undoDelete(s, buildModel(s, ja), first, TODAY)).toBe('restored');
+    expect(ids(s).slice(0, 4)).toEqual(['d01', 'd03', 'd02', 'd04']);
+
+    // from the middle, then its neighbour moved away: back between the items it was between
+    s = fresh();
+    const mid = deleteItem(s, buildModel(s, ja), 'd05', TODAY)!;
+    moveItem(s, buildModel(s, ja), 3, 20);
+    expect(undoDelete(s, buildModel(s, ja), mid, TODAY)).toBe('restored');
+    expect(ids(s).slice(0, 5)).toEqual(['d01', 'd02', 'd03', 'd05', 'd06']);
+    expect(ids(s).at(-1)).toBe('d04');
+
+    // two deletions undone in either order
+    for (const oldestFirst of [true, false]) {
+      s = fresh();
+      const a = deleteItem(s, buildModel(s, ja), 'd01', TODAY)!;
+      const b = deleteItem(s, buildModel(s, ja), 'd02', TODAY)!;
+      for (const u of oldestFirst ? [a, b] : [b, a]) expect(undoDelete(s, buildModel(s, ja), u, TODAY)).toBe('restored');
+      expect(ids(s)).toEqual(DEFAULT_IDS);
+    }
+
+    // restored and renamed on another device meanwhile: the old undo changes nothing
+    s = fresh();
+    const gone = deleteItem(s, buildModel(s, ja), 'd01', TODAY)!;
+    s.applyRemote([['i:d01', { t: 'renamed on the phone' }, Date.now() + 1000]]);
+    const before = s.version;
+    expect(undoDelete(s, buildModel(s, ja), gone, TODAY)).toBe('present');
+    expect(s.version).toBe(before);
+    expect(buildModel(s, ja).items[0]).toEqual({ id: 'd01', text: 'renamed on the phone' });
+
+    // items added after the deletion stay where they are
+    s = fresh();
+    const last = deleteItem(s, buildModel(s, ja), 'd22', TODAY)!;
+    const added = addItem(s, buildModel(s, ja), 'new habit', TODAY)!;
+    undoDelete(s, buildModel(s, ja), last, TODAY);
+    expect(ids(s).slice(-2)).toEqual(['d22', added]);
+  });
+
+  it('undo does not grow the list past the maximum', () => {
+    const s = fresh();
+    const undo = deleteItem(s, buildModel(s, ja), 'd01', TODAY)!;
+    for (let i = buildModel(s, ja).items.length; i < MAX_ITEMS; i++) addItem(s, buildModel(s, ja), `item ${i}`, TODAY);
+    expect(buildModel(s, ja).items).toHaveLength(MAX_ITEMS);
+    const before = s.version;
+    expect(undoDelete(s, buildModel(s, ja), undo, TODAY)).toBe('full');
+    expect(s.version).toBe(before);
   });
 
   it('undo on a later day does not tick the item on the new day', () => {

@@ -1,4 +1,4 @@
-import { expect, type Frame, type Page, test } from '@playwright/test';
+import { expect, type Frame, type Page, type Route, test } from '@playwright/test';
 
 /**
  * The service worker: the app works offline from the build it cached, and a cached file that
@@ -90,21 +90,25 @@ test('works offline and never serves a tampered cache entry', async ({ page, con
   await expect(page).not.toHaveTitle('PWNED');
   await expect(page.getByRole('checkbox')).toHaveCount(22);
 
-  // ... also when Korean is the saved language: the stand-in is shown once, not "redirected" to its
-  // own address over and over, and it does not change the saved language
+  // ... also when Korean is the saved language and the Korean page is opened from a link on another page
+  // of the site (a page opened that way was chosen, and its language is saved): the stand-in is shown
+  // once, not "redirected" to its own address over and over, and it does not change the saved language
   await page.evaluate(() => localStorage.setItem('nirvana:lang', 'ko'));
+  await page.goto('/nirvana/en/');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en');
   let navigations = 0;
   const count = (f: Frame) => {
     if (f === page.mainFrame()) navigations++;
   };
   page.on('framenavigated', count);
-  await page.goto(ko);
+  await page.locator('.footer-langs a[lang="ko"]').click();
+  await expect(page).toHaveURL(/\/nirvana\/ko\/$/);
   await expect(page.getByRole('checkbox')).toHaveCount(22);
   await page.waitForTimeout(1000);
   page.off('framenavigated', count);
   expect(navigations).toBe(1);
   await expect(page.locator('html')).toHaveAttribute('data-lang', 'ja');
-  expect(new URL(page.url()).pathname).toBe('/nirvana/ko/');
+  expect(await page.evaluate(() => document.referrer)).toMatch(/\/nirvana\/en\/$/);
   expect(await page.evaluate(() => localStorage.getItem('nirvana:lang'))).toBe('ko');
   await page.evaluate(() => localStorage.removeItem('nirvana:lang'));
 
@@ -195,6 +199,14 @@ test('a page that runs another build than the worker that takes over is offered 
   await expect(page.getByText(UPDATE)).toBeVisible();
 });
 
+/** The service worker registered for the app: none, one installing, or an active one. */
+function workerState(page: Page) {
+  return page.evaluate(async () => {
+    const reg = await navigator.serviceWorker.getRegistration('/nirvana/');
+    return reg?.installing || reg?.waiting ? 'installing' : reg?.active ? 'active' : 'none';
+  });
+}
+
 test('pages rewritten on the way (a filter that injects into every page) do not make every load download everything again', async ({ page, context }) => {
   await context.route('https://accounts.google.com/**', (route) => route.fulfill({ contentType: 'text/javascript', body: NOOP_GSI }));
   // what such a filter does to every page it passes on
@@ -208,18 +220,84 @@ test('pages rewritten on the way (a filter that injects into every page) do not 
   context.on('request', (req) => {
     if (new URL(req.url()).pathname === '/nirvana/zh/') installs++;
   });
+  /** Waits for install number `n` to end; then whether a worker is active. */
+  const install = async (n: number) => {
+    await expect.poll(() => installs).toBe(n);
+    await expect.poll(() => workerState(page)).not.toBe('installing');
+    return workerState(page);
+  };
 
+  // right after a deploy, files can differ for a while (the server or a cached copy is not this version yet):
+  // the worker is not installed then, and the next load tries again
+  /** When the worker first saw the files differ (it keeps that time while it is not installed); `set` changes it. */
+  const differsSince = (set?: number) =>
+    page.evaluate(async (set) => {
+      const name = (await caches.keys()).find((n) => n.startsWith('nirvana-'))!;
+      const cache = await caches.open(name);
+      const marker = (await cache.keys()).find((r) => new URL(r.url).pathname === '/nirvana/sw-differs')!;
+      if (set !== undefined) await cache.put(marker, new Response(String(set)));
+      return Number(await (await cache.match(marker))!.text());
+    }, set);
   await page.goto('/nirvana/');
-  await expect.poll(() => page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration('/nirvana/'))?.active)).toBe(true);
-  expect(installs).toBe(1);
+  expect(await install(1)).toBe('none');
+  const since = await differsSince();
+  expect(since).toBeGreaterThan(Date.now() - 5 * 60_000);
+  await page.reload();
+  expect(await install(2)).toBe('none');
+  expect(await differsSince()).toBe(since); // the first time, not the latest
+
+  // once they have differed for 10 minutes they differ for good, but not if the server has moved on to
+  // another version of the worker
+  await differsSince(Date.now() - 11 * 60_000);
+  // (the worker asks for sw.js itself; the browser's request for the worker's script says what it is for)
+  const movedOn = (route: Route) =>
+    route.request().headers()['service-worker'] === 'script'
+      ? route.fallback()
+      : route.fulfill({ contentType: 'text/javascript', body: '/* another version */' });
+  await context.route('**/nirvana/sw.js*', movedOn);
+  await page.reload();
+  expect(await install(3)).toBe('none');
+  await context.unroute('**/nirvana/sw.js*', movedOn);
+  await page.reload();
+  expect(await install(4)).toBe('active');
+
   for (let i = 0; i < 2; i++) {
     await page.reload();
     await expect(page.getByRole('checkbox')).toHaveCount(22);
   }
   await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
-  expect(installs).toBe(1);
+  expect(installs).toBe(4);
   // the rewritten pages are not kept (they are not what was built); the app's script is
   expect(await page.evaluate(async () => !!(await caches.match('/nirvana/zh/')))).toBe(false);
   const script = await page.evaluate(() => (document.querySelector('script[type=module][src]') as HTMLScriptElement).src);
   expect(await page.evaluate(async (src) => !!(await caches.match(src)), script)).toBe(true);
+  expect(await page.evaluate(async () => !!(await caches.match('/nirvana/sw-differs')))).toBe(false);
+});
+
+test('a file the server cannot give while a new version installs: the version in control stays, with its copies', async ({ page, context }) => {
+  await controlled(page);
+  const entry = await page.evaluate(() => new URL((document.querySelector('script[type=module][src]') as HTMLScriptElement).src).pathname);
+  // e.g. a 503 from the CDN right after a deploy, for the new worker's fetch of the app's script
+  await context.route(`**${entry}`, (route) => (route.request().serviceWorker() ? route.fulfill({ status: 503, body: 'busy' }) : route.fallback()));
+  const outcome = await page.evaluate(() =>
+    navigator.serviceWorker.register('/nirvana/sw.js?next', { scope: '/nirvana/' }).then(
+      (reg) =>
+        new Promise<string>((resolve) => {
+          const worker = reg.installing;
+          if (!worker) return resolve('no install');
+          worker.addEventListener('statechange', () => {
+            if (worker.state === 'redundant' || worker.state === 'activated') resolve(worker.state);
+          });
+        }),
+    ),
+  );
+  expect(outcome).toBe('redundant');
+  expect(await page.evaluate(() => new URL(navigator.serviceWorker.controller!.scriptURL).search)).toBe('');
+
+  // offline, the app runs from the copies of the version in control
+  await context.setOffline(true);
+  await page.reload();
+  await page.locator('label.check').first().click();
+  await expect(page.getByRole('checkbox').first()).toBeChecked();
+  await context.setOffline(false);
 });

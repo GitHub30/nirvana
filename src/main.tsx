@@ -1,5 +1,5 @@
 import { hydrate, render } from 'preact';
-import { App } from './App';
+import { App, type EarlyTick } from './App';
 import { langFromTag } from './i18n/langs';
 import { seedDefaults } from './lib/model';
 import { storage } from './lib/storage';
@@ -13,15 +13,21 @@ seedDefaults(store);
 
 const root = document.getElementById('app');
 if (root) {
+  // Boxes the visitor ticked on the prerendered page while this script loaded: the app records them.
+  const earlyTicks: EarlyTick[] = [];
+  for (const box of root.querySelectorAll<HTMLInputElement>('#panel-check .check-input:checked')) {
+    const item = box.closest<HTMLElement>('li[data-id]');
+    if (item?.dataset.id) earlyTicks.push({ id: item.dataset.id, text: item.querySelector('.item-text')?.textContent ?? '' });
+  }
   // The page ships prerendered markup (default data) for a fast first paint and crawlers.
   // A first visit shows exactly that, so it is hydrated in place; with local data (or a
   // deep link to another view) the live app is rendered from scratch instead.
   const fresh = document.documentElement.classList.contains('returning') || new URLSearchParams(location.search).has('view');
   if (fresh) {
     root.replaceChildren();
-    render(<App lang={lang} store={store} />, root);
+    render(<App lang={lang} store={store} earlyTicks={earlyTicks} />, root);
   } else {
-    hydrate(<App lang={lang} store={store} />, root);
+    hydrate(<App lang={lang} store={store} earlyTicks={earlyTicks} />, root);
   }
   document.documentElement.classList.remove('returning');
 }

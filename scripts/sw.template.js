@@ -5,6 +5,10 @@ const BASE = '__BASE__';
 const PRECACHE = __PRECACHE__;
 const CACHE = `nirvana-${VERSION}`;
 const NAV_TIMEOUT = 4000;
+/** Where the time files were first seen to differ from this build is kept, while this version is not installed. */
+const DIFFERS = `${BASE}sw-differs`;
+/** GitHub Pages lets copies of its files be cached for 10 minutes: a difference that lasts longer is for good. */
+const DIFFERS_FOR = 10 * 60 * 1000;
 const built = (path) => Object.prototype.hasOwnProperty.call(PRECACHE, path);
 
 // Other pages on the same origin (every project of a github.io account shares it) can open this
@@ -19,15 +23,31 @@ self.addEventListener('install', (event) => {
       const stored = await Promise.all(
         Object.keys(PRECACHE).map(async (path) => storeIfBuilt(path, await fetch(new Request(path, { cache: 'reload' })))),
       );
-      // A file that is not the one this worker was built with: during a deploy the server can already
-      // have newer files, and then this version is not installed (the next one is). But something that
-      // rewrites pages on the way (a filter, an antivirus, a proxy) makes them differ for good: refusing
-      // then would fetch every file again on every page load, so this version is installed without them.
-      if (stored.includes(false) && !(await stillDeployed())) throw new Error('a newer version is being deployed');
+      // a file the server did not give (an error, a redirect away): this version is installed on a later
+      // load, and the one in control keeps its complete copies until then
+      if (stored.includes('failed')) throw new Error('a file of this version could not be fetched');
+      if (stored.includes('differs') && !(await differenceLasts())) throw new Error('files differ from this version');
+      await (await caches.open(CACHE)).delete(DIFFERS);
       await self.skipWaiting();
     })(),
   );
 });
+
+/**
+ * Whether this version is installed without the files that differ from its build. Right after a deploy the
+ * server can have newer files (or, from a cached copy, older ones): this version is installed once they are
+ * the ones it was built with (or the next version is). But something that rewrites pages on the way (a filter,
+ * an antivirus, a proxy) makes them differ for good, and refusing then would fetch every file again on every
+ * page load. So a difference is accepted once it has lasted DIFFERS_FOR and the server still serves this version.
+ */
+async function differenceLasts() {
+  const cache = await caches.open(CACHE);
+  const now = Date.now();
+  const since = Number(await (await cache.match(DIFFERS))?.text());
+  if (since > 0 && since <= now) return now - since >= DIFFERS_FOR && stillDeployed();
+  await cache.put(DIFFERS, new Response(String(now)));
+  return false;
+}
 
 /** Whether the server still serves this version of the worker. */
 async function stillDeployed() {
@@ -98,14 +118,14 @@ async function verified(path) {
   return null;
 }
 
-/** Stores a response for a built file if it is that file as built; true if it was. */
+/** Stores a response for a built file if it is that file as built: 'stored', 'differs' (other bytes) or 'failed'. */
 async function storeIfBuilt(path, res) {
-  if (!res || !res.ok || res.type !== 'basic') return false;
+  if (!res || !res.ok || res.type !== 'basic') return 'failed';
   const body = await res.arrayBuffer();
-  if ((await sha256(body)) !== PRECACHE[path][0]) return false; // e.g. newer, after a deploy
+  if ((await sha256(body)) !== PRECACHE[path][0]) return 'differs'; // e.g. newer, after a deploy
   const cache = await caches.open(CACHE);
   await cache.put(path, asBuilt(path, body));
-  return true;
+  return 'stored';
 }
 
 /** The built page for a path: /nirvana/en, /nirvana/en/ and /nirvana/en/index.html are the same page. */

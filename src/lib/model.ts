@@ -234,6 +234,7 @@ export function editItem(store: Store, model: Model, id: string, text: string): 
 export interface DeletedItem {
   id: string;
   value: KvValue;
+  /** the order of the list when it was deleted, items deleted before it included (where `o` still has them) */
   order: string[];
   /** the day of the deletion, and whether the item was checked that day */
   day: string;
@@ -249,25 +250,55 @@ export function deleteItem(store: Store, model: Model, id: string, today: string
   const prev = store.get(`i:${id}`);
   if (prev === undefined || prev === null) return null;
   const checked = model.checked.get(today)?.has(id) ?? false;
+  // the list as shown, with the items deleted earlier still in their places (`o` keeps them):
+  // undoing those in any order then puts each back where it was
+  const stored = store.get('o');
+  const order = Array.isArray(stored) ? [...new Set(stored.filter((x): x is string => typeof x === 'string'))] : [];
+  for (const item of model.items) if (!order.includes(item.id)) order.push(item.id);
   store.setMany([
     [`i:${id}`, null],
     ...(checked ? ([[`c:${today}:${id}`, 0]] as [string, KvValue][]) : []),
     ...touchTodayTotal(model, today, model.items.length - 1),
   ]);
-  return { id, value: prev, order: model.items.map((i) => i.id), day: today, checked };
+  return { id, value: prev, order, day: today, checked };
 }
 
-export function undoDelete(store: Store, model: Model, undo: DeletedItem, today: string): void {
+/**
+ * Puts a deleted item back where it was among the items there now: the list may have changed
+ * since (items moved, added, deleted or restored, here or on another device), and those changes
+ * stay. Changes nothing when the item is back already ('present') or the list is full ('full').
+ */
+export function undoDelete(store: Store, model: Model, undo: DeletedItem, today: string): 'restored' | 'present' | 'full' {
   const current = model.items.map((i) => i.id);
-  // Keep items added meanwhile, restore the previous position of the deleted one.
-  const order = undo.order.filter((x) => x === undo.id || current.includes(x));
-  for (const x of current) if (!order.includes(x)) order.push(x);
+  if (current.includes(undo.id)) return 'present';
+  if (current.length >= MAX_ITEMS) return 'full';
+  // the place that keeps the most of the order the list had: the fewest items now on the other side
+  // of it than they were (the first such place)
+  const rank = new Map(undo.order.map((x, i) => [x, i]));
+  const at = rank.get(undo.id) ?? -1;
+  const side = (x: string) => {
+    const r = rank.get(x);
+    return r === undefined || at < 0 ? 0 : r < at ? -1 : 1;
+  };
+  let cost = current.filter((x) => side(x) < 0).length;
+  let best = 0;
+  let least = cost;
+  for (let i = 0; i < current.length; i++) {
+    cost += side(current[i]!);
+    if (cost < least) {
+      least = cost;
+      best = i + 1;
+    }
+  }
+  const order = [...current];
+  order.splice(best, 0, undo.id);
   store.setMany([
     [`i:${undo.id}`, undo.value],
     ['o', order],
     ...(undo.checked && undo.day === today ? ([[`c:${today}:${undo.id}`, 1]] as [string, KvValue][]) : []),
     ...touchTodayTotal(model, today, model.items.length + 1),
   ]);
+  return 'restored';
 }
 
 export function moveItem(store: Store, model: Model, from: number, to: number): boolean {

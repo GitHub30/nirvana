@@ -1,5 +1,6 @@
 # 涅槃 Nirvana — sync API
 # Deploy:   npx wrangler d1 migrations apply nirvana --remote && npx wrangler deploy
+#           (back to back; since 0005 either order is safe: in between, sync and deletion fail and write nothing)
 # Secret:   npx wrangler secret put SESSION_SECRET   (random, ≥ 32 characters)
 name = "nirvana-api"
 main = "src/index.ts"

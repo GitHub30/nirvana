@@ -47,6 +47,9 @@ export class Store {
   private lastRaw: string | null | undefined;
   /** the last write to localStorage failed (quota): the next save must not be skipped */
   private saveFailed = false;
+  /** local edits so far (own changes, imports): a save that keeps failing is reported again only after a new one */
+  private edits = 0;
+  private reportedEdits = -1;
 
   constructor(private storage: Storage | null) {}
 
@@ -141,6 +144,7 @@ export class Store {
       const u = Math.max(now, (cur?.u ?? 0) + 1);
       this.map.set(k, { v, u, s: encodeValue(v), d: 1 });
     }
+    this.edits++;
     this.emit(true);
   }
 
@@ -179,6 +183,7 @@ export class Store {
         n++;
       }
     }
+    if (n && opts.markDirty) this.edits++;
     if (n) this.emit(true);
     return n;
   }
@@ -282,8 +287,14 @@ export class Store {
     try {
       this.storage.setItem(STORAGE_KEY, json);
     } catch (e) {
+      // reported when saving starts to fail, then only when a new local edit cannot be saved either:
+      // retrying the same data (every sync does) stays quiet
+      const report = !this.saveFailed || this.edits !== this.reportedEdits;
       this.saveFailed = true;
-      this.onError(e);
+      if (report) {
+        this.reportedEdits = this.edits;
+        this.onError(e);
+      }
       return false;
     }
     this.lastRaw = json;

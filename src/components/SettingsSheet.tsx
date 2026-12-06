@@ -47,6 +47,8 @@ interface SheetProps {
   onExport: () => void;
   onImport: (file: File) => void;
   onReset: () => void;
+  /** shown over the sheet (the toasts, while it is open) */
+  children?: preact.ComponentChildren;
 }
 
 export function SettingsSheet(p: SheetProps) {
@@ -241,6 +243,7 @@ export function SettingsSheet(p: SheetProps) {
           {dict.version} {APP_VERSION}
         </p>
       </div>
+      {p.children}
     </dialog>
   );
 }

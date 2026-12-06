@@ -4,12 +4,20 @@ import type { D1Database, D1PreparedStatement, D1Result } from '../src/types';
 
 const MIGRATIONS = new URL('../migrations/', import.meta.url);
 
-/** Minimal in-memory D1 stand-in on node:sqlite (same SQLite dialect as D1), with every migration applied in order. */
-export function createTestD1(): D1Database & { raw: DatabaseSync } {
+export const MIGRATION_FILES = readdirSync(MIGRATIONS).filter((f) => f.endsWith('.sql')).sort();
+
+/** Applies migrations [from, to) in order. */
+export function applyMigrations(db: DatabaseSync, from = 0, to = MIGRATION_FILES.length): void {
+  for (const file of MIGRATION_FILES.slice(from, to)) db.exec(readFileSync(new URL(file, MIGRATIONS), 'utf8'));
+}
+
+/**
+ * Minimal in-memory D1 stand-in on node:sqlite (same SQLite dialect as D1), with the migrations
+ * applied in order (`migrations`: how many of them; all by default).
+ */
+export function createTestD1(migrations = MIGRATION_FILES.length): D1Database & { raw: DatabaseSync } {
   const db = new DatabaseSync(':memory:');
-  for (const file of readdirSync(MIGRATIONS).filter((f) => f.endsWith('.sql')).sort()) {
-    db.exec(readFileSync(new URL(file, MIGRATIONS), 'utf8'));
-  }
+  applyMigrations(db, 0, migrations);
 
   const exec = (sql: string, params: unknown[]): Record<string, unknown>[] =>
     db
