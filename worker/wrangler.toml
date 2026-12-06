@@ -1,0 +1,27 @@
+# 涅槃 Nirvana — sync API
+# Deploy:   npx wrangler d1 migrations apply nirvana --remote && npx wrangler deploy
+# Secret:   npx wrangler secret put SESSION_SECRET   (random, ≥ 32 characters)
+name = "nirvana-api"
+main = "src/index.ts"
+compatibility_date = "2026-10-01"
+workers_dev = true
+preview_urls = false
+
+[vars]
+GOOGLE_CLIENT_ID = "628607829305-vaq4a7km6nbpht6jgoll3h6m8t5uhe21.apps.googleusercontent.com"
+ALLOWED_ORIGINS = "https://github30.github.io,http://localhost:4173,http://localhost:5173"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nirvana"
+database_id = "1499658f-a4b9-4adb-b334-444d22de2078"
+migrations_dir = "migrations"
+
+# 60 requests per minute per account (sync) or per IP (sign-in)
+[[ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "7301"
+simple = { limit = 60, period = 60 }
+
+[observability]
+enabled = true

@@ -1,0 +1,548 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { Checklist, DateNav, ProgressCard } from './components/CheckView';
+import { Header } from './components/Header';
+import { HistoryView } from './components/HistoryView';
+import { IconList, IconTrend } from './components/icons';
+import { type GsiState, SettingsSheet } from './components/SettingsSheet';
+import { Toasts } from './components/Toasts';
+import { DICTS, fmt } from './i18n';
+import { type Lang, langMeta, LANGS, langPath } from './i18n/langs';
+import {
+  ApiError,
+  deleteCloudData,
+  exchangeCredential,
+  gsiLoaded,
+  initGsi,
+  loadGsi,
+  loadSession,
+  type Session,
+  saveSession,
+  setSignedOut,
+  wasSignedOut,
+} from './lib/auth';
+import { PREF_LANG, PREF_LANG_HINT, PREF_SESSION } from './lib/config';
+import { msUntilMidnight, todayKey } from './lib/date';
+import { useAnnouncer, useSubscription, useToasts } from './lib/hooks';
+import type { Change } from './lib/kv';
+import {
+  addItem,
+  buildModel,
+  currentStreak,
+  deleteItem,
+  editItem,
+  moveItem,
+  resetItems,
+  toggleCheck,
+  undoDelete,
+} from './lib/model';
+import { readPref, writePref } from './lib/storage';
+import { STORAGE_KEY, type Store } from './lib/store';
+import { SyncEngine } from './lib/sync';
+import { applyTheme, effectiveTheme, getThemePref, nextTheme, setThemePref, type ThemePref } from './lib/theme';
+
+type View = 'check' | 'history';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt(): Promise<void>;
+  userChoice: Promise<{ outcome: string }>;
+}
+
+export interface AppProps {
+  lang: Lang;
+  store: Store;
+  /** server-side prerender: no browser APIs, no dates */
+  ssr?: boolean;
+}
+
+function initialView(ssr: boolean): View {
+  if (ssr) return 'check';
+  return new URLSearchParams(location.search).get('view') === 'history' ? 'history' : 'check';
+}
+
+export function App({ lang, store, ssr = false }: AppProps) {
+  const dict = DICTS[lang];
+  const meta = langMeta(lang);
+
+  // ---------------------------------------------------------------- data
+  const subscribeStore = useCallback((fn: () => void) => store.subscribe(fn), [store]);
+  useSubscription(subscribeStore);
+  const version = store.version;
+  const model = useMemo(() => buildModel(store, dict), [store, version, dict]);
+
+  const [today, setToday] = useState<string | null>(() => (ssr ? null : todayKey()));
+  const [date, setDate] = useState<string | null>(today);
+  const [view, setView] = useState<View>(() => initialView(ssr));
+  const [editing, setEditing] = useState(false);
+  const [focusAdd, setFocusAdd] = useState(0);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [theme, setTheme] = useState<ThemePref>(() => (ssr ? 'system' : getThemePref()));
+  const [session, setSession] = useState<Session | null>(() => (ssr ? null : loadSession()));
+  const [gsi, setGsi] = useState<GsiState>('idle');
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [installEvent, setInstallEvent] = useState<BeforeInstallPromptEvent | null>(null);
+  const { toasts, show, dismiss } = useToasts();
+  const { message: announcement, announce } = useAnnouncer();
+
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+
+  // ---------------------------------------------------------------- sync
+  const signOutLocal = useCallback(
+    (reason: 'user' | 'expired' | 'deleted') => {
+      saveSession(null);
+      setSession(null);
+      sessionRef.current = null;
+      if (reason !== 'expired') setSignedOut(true);
+      if (gsiLoaded()) window.google?.accounts?.id?.disableAutoSelect();
+    },
+    [],
+  );
+
+  const sync = useMemo(
+    () =>
+      ssr
+        ? null
+        : new SyncEngine(store, {
+            getSession: () => sessionRef.current,
+            onSession: (s) => {
+              saveSession(s);
+              sessionRef.current = s;
+              setSession(s);
+            },
+            onUnauthorized: () => {
+              sync?.stop(false);
+              signOutLocal('expired');
+              show(dict.sessionExpired);
+            },
+          }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [store, ssr],
+  );
+  const subscribeSync = useCallback((fn: () => void) => sync?.subscribe(fn) ?? (() => {}), [sync]);
+  useSubscription(subscribeSync);
+  const syncState = sync?.state ?? { status: 'off' as const, lastSync: null };
+
+  // start syncing for an existing session
+  useEffect(() => {
+    if (sync && sessionRef.current) sync.start(sessionRef.current);
+  }, [sync]);
+
+  // push local changes shortly after they happen
+  useEffect(() => store.subscribe(() => sync?.schedule(1500)), [store, sync]);
+
+  // ---------------------------------------------------------------- lifecycle
+  useEffect(() => {
+    if (ssr) return;
+    let midnight: ReturnType<typeof setTimeout>;
+    const refreshToday = () => {
+      const t = todayKey();
+      setToday((prev) => {
+        if (prev !== t) setDate((d) => (d === prev ? t : d));
+        return t;
+      });
+      clearTimeout(midnight);
+      midnight = setTimeout(refreshToday, msUntilMidnight());
+    };
+    midnight = setTimeout(refreshToday, msUntilMidnight());
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        store.flush();
+        if (sessionRef.current && store.hasDirty()) void sync?.syncNow({ keepalive: true });
+      } else {
+        refreshToday();
+        sync?.schedule(300);
+      }
+    };
+    const onPageHide = () => store.flush();
+    const onOnline = () => sync?.schedule(100);
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === STORAGE_KEY) store.mergeFromStorage();
+      if (e.key === PREF_SESSION) {
+        const s = loadSession();
+        sessionRef.current = s;
+        setSession(s);
+        if (s) sync?.start(s);
+        else sync?.stop(false);
+      }
+    };
+    const onFs = () => setIsFullscreen(!!document.fullscreenElement);
+    const onInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallEvent(e as BeforeInstallPromptEvent);
+    };
+    const onInstalled = () => setInstallEvent(null);
+    const poll = setInterval(() => {
+      if (document.visibilityState === 'visible') sync?.schedule(0);
+    }, 5 * 60_000);
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('storage', onStorage);
+    document.addEventListener('fullscreenchange', onFs);
+    window.addEventListener('beforeinstallprompt', onInstall);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      clearTimeout(midnight);
+      clearInterval(poll);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('storage', onStorage);
+      document.removeEventListener('fullscreenchange', onFs);
+      window.removeEventListener('beforeinstallprompt', onInstall);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
+  }, [store, sync, ssr]);
+
+  // a new service worker took over: offer a reload
+  useEffect(() => {
+    if (ssr) return;
+    const onUpdate = () => show(dict.updateReady, { duration: 0, action: { label: dict.reload, run: () => location.reload() } });
+    window.addEventListener('nirvana:update', onUpdate);
+    return () => window.removeEventListener('nirvana:update', onUpdate);
+  }, [ssr, dict, show]);
+
+  // keep ?view= in the URL so reloads and shortcuts land on the same view
+  useEffect(() => {
+    if (ssr) return;
+    const url = new URL(location.href);
+    if (view === 'history') url.searchParams.set('view', 'history');
+    else url.searchParams.delete('view');
+    if (url.href !== location.href) history.replaceState(history.state, '', url);
+  }, [view, ssr]);
+
+  // ---------------------------------------------------------------- Google sign-in
+  const onCredential = useCallback(
+    async (credential: string) => {
+      try {
+        const s = await exchangeCredential(credential);
+        const previous = sync?.lastSub ?? null;
+        if (previous && previous !== s.sub) {
+          if (!confirm(dict.switchAccountConfirm)) {
+            if (gsiLoaded()) window.google?.accounts?.id?.disableAutoSelect();
+            return;
+          }
+          store.markAllDirty();
+        }
+        saveSession(s);
+        sessionRef.current = s;
+        setSession(s);
+        setSignedOut(false);
+        sync?.start(s);
+        show(fmt(dict.signedIn, { name: s.user.name }));
+      } catch {
+        show(dict.signInFailed);
+      }
+    },
+    [dict, show, store, sync],
+  );
+  const credentialRef = useRef(onCredential);
+  credentialRef.current = onCredential;
+
+  const ensureGsi = useCallback(
+    async (prompt: boolean) => {
+      if (sessionRef.current) return;
+      setGsi((g) => (g === 'ready' ? g : 'loading'));
+      try {
+        const id = await loadGsi(meta.gsi);
+        initGsi(id, (c) => void credentialRef.current(c), !wasSignedOut());
+        setGsi('ready');
+        if (prompt && !sessionRef.current) id.prompt();
+      } catch {
+        setGsi('error');
+      }
+    },
+    [meta.gsi],
+  );
+
+  // One Tap: load Google's script only after the first interaction (keeps the first paint fast and quiet).
+  useEffect(() => {
+    if (ssr || session || wasSignedOut()) return;
+    const events = ['pointerdown', 'keydown', 'touchstart'] as const;
+    const go = () => {
+      events.forEach((ev) => window.removeEventListener(ev, go, true));
+      setTimeout(() => void ensureGsi(true), 600);
+    };
+    events.forEach((ev) => window.addEventListener(ev, go, { capture: true, passive: true }));
+    return () => events.forEach((ev) => window.removeEventListener(ev, go, true));
+  }, [ssr, session, ensureGsi]);
+
+  useEffect(() => {
+    if (sheetOpen && !session) void ensureGsi(false);
+  }, [sheetOpen, session, ensureGsi]);
+
+  const renderGoogleButton = useCallback(
+    (el: HTMLElement) => {
+      const id = window.google?.accounts?.id;
+      if (!id) return;
+      el.replaceChildren();
+      id.renderButton(el, {
+        type: 'standard',
+        theme: effectiveTheme(theme) === 'dark' ? 'filled_black' : 'outline',
+        size: 'large',
+        text: 'signin_with',
+        shape: 'pill',
+        logo_alignment: 'left',
+        locale: meta.gsi,
+        width: 260,
+      });
+    },
+    [theme, meta.gsi],
+  );
+
+  // ---------------------------------------------------------------- language suggestion
+  useEffect(() => {
+    if (ssr || readPref(PREF_LANG) || readPref(PREF_LANG_HINT)) return;
+    const browser = (navigator.languages?.[0] ?? navigator.language ?? '').toLowerCase();
+    const match = LANGS.find((l) => browser === l.tag.toLowerCase() || browser.split('-')[0] === l.code);
+    if (!match || match.code === lang) return;
+    const target = DICTS[match.code];
+    const t = setTimeout(() => {
+      show(target.suggestLang, {
+        duration: 12_000,
+        action: {
+          label: target.switchLang,
+          run: () => {
+            writePref(PREF_LANG, match.code);
+            location.href = langPath(match.code) + location.search;
+          },
+        },
+      });
+      writePref(PREF_LANG_HINT, '1');
+    }, 1500);
+    return () => clearTimeout(t);
+  }, [ssr, lang, show]);
+
+  // ---------------------------------------------------------------- derived values
+  const viewDate = date ?? today;
+  const checked = useMemo(() => (viewDate && model.checked.get(viewDate)) || new Set<string>(), [model, viewDate]);
+  const done = model.items.reduce((n, it) => n + (checked.has(it.id) ? 1 : 0), 0);
+  const streak = today ? currentStreak(model, today) : 0;
+
+  // ---------------------------------------------------------------- actions
+  const onToggle = (id: string, on: boolean) => {
+    if (!viewDate) return;
+    const willComplete = on && done + 1 === model.items.length;
+    toggleCheck(store, model, viewDate, id, on);
+    if (willComplete) show(dict.allDone);
+  };
+
+  const onAdd = (text: string) => {
+    if (!today) return false;
+    const id = addItem(store, model, text, today);
+    return id !== null;
+  };
+
+  const onDelete = (id: string) => {
+    if (!today) return;
+    const item = model.items.find((i) => i.id === id);
+    const undo = deleteItem(store, model, id, today);
+    if (!undo || !item) return;
+    show(fmt(dict.deleted, { text: item.text.slice(0, 40) }), {
+      action: {
+        label: dict.undo,
+        run: () => {
+          const m = buildModel(store, dict);
+          undoDelete(store, m, undo, todayKey());
+        },
+      },
+    });
+  };
+
+  const onMove = (from: number, to: number, viaKeyboard: boolean) => {
+    const item = model.items[from];
+    if (!moveItem(store, model, from, to) || !item) return;
+    if (viaKeyboard) announce(fmt(dict.moved, { text: item.text.slice(0, 40), pos: to + 1 }));
+  };
+
+  const cycleTheme = () => {
+    const t = nextTheme(theme);
+    setThemePref(t);
+    setTheme(t);
+  };
+
+  const chooseTheme = (t: ThemePref) => {
+    setThemePref(t);
+    setTheme(t);
+  };
+
+  useEffect(() => {
+    if (!ssr) applyTheme(theme);
+  }, [theme, ssr]);
+
+  const toggleFullscreen = async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+    } catch {
+      /* not allowed */
+    }
+  };
+
+  const install = async () => {
+    if (!installEvent) return;
+    await installEvent.prompt().catch(() => {});
+    setInstallEvent(null);
+  };
+
+  const exportData = () => {
+    const data = { app: 'nirvana', version: 1, exportedAt: new Date().toISOString(), entries: store.exportAll() };
+    const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `nirvana-${todayKey()}.json`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+  };
+
+  const importData = async (file: File) => {
+    try {
+      if (file.size > 20 * 1024 * 1024) throw new Error('too large');
+      const data = JSON.parse(await file.text()) as { app?: unknown; entries?: unknown };
+      if (data?.app !== 'nirvana' || !Array.isArray(data.entries)) throw new Error('format');
+      const n = store.applyRemote(data.entries as Change[], { markDirty: true });
+      show(fmt(dict.importDone, { n }));
+    } catch {
+      show(dict.importFailed);
+    }
+  };
+
+  const reset = () => {
+    if (!today || !confirm(dict.resetConfirm)) return;
+    resetItems(store, model, today);
+    show(dict.resetDone);
+  };
+
+  const signOut = () => {
+    sync?.stop(false);
+    signOutLocal('user');
+    show(dict.signedOut);
+  };
+
+  const deleteCloud = async () => {
+    const s = sessionRef.current;
+    if (!s || !confirm(dict.deleteCloudConfirm)) return;
+    try {
+      await deleteCloudData(s.token);
+      sync?.stop(true);
+      store.markAllDirty();
+      signOutLocal('deleted');
+      show(dict.deleteCloudDone);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        sync?.stop(false);
+        signOutLocal('expired');
+        show(dict.sessionExpired);
+      } else show(dict.syncError);
+    }
+  };
+
+  const pickDate = (d: string) => {
+    setDate(d);
+    setView('check');
+    requestAnimationFrame(() => document.getElementById('tab-check')?.focus());
+  };
+
+  const onTabKey = (e: KeyboardEvent) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') return;
+    e.preventDefault();
+    const next: View = view === 'check' ? 'history' : 'check';
+    const target = e.key === 'Home' ? 'check' : e.key === 'End' ? 'history' : next;
+    setView(target);
+    document.getElementById(`tab-${target}`)?.focus();
+  };
+
+  // ---------------------------------------------------------------- render
+  return (
+    <>
+      <Header
+        lang={lang}
+        dict={dict}
+        theme={theme}
+        user={session?.user ?? null}
+        onCycleTheme={cycleTheme}
+        onOpenSettings={() => setSheetOpen(true)}
+      />
+      <main id="main" class="main" tabIndex={-1}>
+        <div class="tabs" role="tablist" aria-label={dict.views}>
+          {(['check', 'history'] as const).map((v) => (
+            <button
+              key={v}
+              type="button"
+              role="tab"
+              id={`tab-${v}`}
+              class="tab"
+              aria-selected={view === v}
+              aria-controls={`panel-${v}`}
+              tabIndex={view === v ? 0 : -1}
+              onClick={() => setView(v)}
+              onKeyDown={onTabKey}
+            >
+              {v === 'check' ? <IconList size={18} /> : <IconTrend size={18} />}
+              {v === 'check' ? dict.tabCheck : dict.tabHistory}
+            </button>
+          ))}
+        </div>
+
+        <div id="panel-check" role="tabpanel" aria-labelledby="tab-check" class="panel" hidden={view !== 'check'}>
+          <DateNav dict={dict} locale={meta.locale} date={viewDate} today={today} onChange={setDate} />
+          <ProgressCard dict={dict} done={done} total={model.items.length} streak={streak} />
+          <Checklist
+            dict={dict}
+            items={model.items}
+            checked={checked}
+            editing={editing}
+            focusAdd={focusAdd}
+            onToggle={onToggle}
+            onEditMode={(on) => {
+              setEditing(on);
+              if (on) setFocusAdd((n) => n + 1);
+            }}
+            onAdd={onAdd}
+            onRename={(id, text) => editItem(store, model, id, text)}
+            onDelete={onDelete}
+            onMove={onMove}
+          />
+        </div>
+
+        <div id="panel-history" role="tabpanel" aria-labelledby="tab-history" class="panel" hidden={view !== 'history'}>
+          {view === 'history' && today && <HistoryView dict={dict} meta={meta} model={model} today={today} onPick={pickDate} />}
+        </div>
+      </main>
+
+      {!ssr && (
+        <SettingsSheet
+          open={sheetOpen}
+          dict={dict}
+          locale={meta.locale}
+          session={session}
+          sync={syncState}
+          gsi={gsi}
+          theme={theme}
+          canFullscreen={!!document.fullscreenEnabled}
+          isFullscreen={isFullscreen}
+          canInstall={!!installEvent}
+          onClose={() => setSheetOpen(false)}
+          onRenderGoogleButton={renderGoogleButton}
+          onSignOut={signOut}
+          onSyncNow={() => void sync?.syncNow()}
+          onDeleteCloud={() => void deleteCloud()}
+          onTheme={chooseTheme}
+          onFullscreen={() => void toggleFullscreen()}
+          onInstall={() => void install()}
+          onExport={exportData}
+          onImport={(f) => void importData(f)}
+          onReset={reset}
+        />
+      )}
+      <Toasts dict={dict} toasts={toasts} onDismiss={dismiss} />
+      <p class="sr-only" aria-live="polite">
+        {announcement}
+      </p>
+    </>
+  );
+}
