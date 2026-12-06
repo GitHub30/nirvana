@@ -9,6 +9,7 @@
 - フルスクリーン PWA（オフライン対応、ホーム画面に追加）
 - ライト / ダーク / システム連動、5 言語（国旗つきの言語メニュー）
 - 言語ごとに事前レンダリングしたページ、OGP、JSON-LD、hreflang、sitemap、`llms.txt`
+- AI エージェント向けの [WebMCP](https://developer.chrome.com/docs/ai/webmcp) ツール（対応ブラウザで `get_checklist` / `set_item_checked` / `add_item` / `rename_item` / `delete_item` / `get_stats` を登録）
 
 ## 構成
 
@@ -18,7 +19,7 @@
 | `src/ssg/`, `scripts/prerender.mjs` | 言語ごとの静的ページ、マニフェスト、sitemap、robots、llms.txt、Service Worker を生成 |
 | `worker/` | 同期 API（Cloudflare Workers + D1）。Google ID トークンを検証し、Google アカウント ID（`sub`）だけを保存 |
 | `tests/unit`, `worker/test` | Vitest（データモデル、LWW、同期エンジン ⇄ Worker の結合テスト） |
-| `tests/e2e` | Playwright + axe（操作、アクセシビリティ、2 端末のログイン・同期） |
+| `tests/e2e` | Playwright + axe（操作、アクセシビリティ、2 端末のログイン・同期、Chromium の WebMCP 実装でのツール呼び出し） |
 
 ### データと同期
 

@@ -28,8 +28,10 @@ import {
   addItem,
   buildModel,
   currentStreak,
+  type DeletedItem,
   deleteItem,
   editItem,
+  type Item,
   moveItem,
   resetItems,
   toggleCheck,
@@ -39,6 +41,7 @@ import { readPref, writePref } from './lib/storage';
 import { STORAGE_KEY, type Store } from './lib/store';
 import { SyncEngine } from './lib/sync';
 import { applyTheme, effectiveTheme, getThemePref, nextTheme, setThemePref, type ThemePref } from './lib/theme';
+import { registerAgentTools } from './lib/webmcp';
 
 type View = 'check' | 'history';
 
@@ -335,21 +338,29 @@ export function App({ lang, store, ssr = false }: AppProps) {
     return id !== null;
   };
 
+  const offerUndo = useCallback(
+    (item: Item, undo: DeletedItem) => {
+      show(fmt(dict.deleted, { text: item.text.slice(0, 40) }), {
+        action: { label: dict.undo, run: () => undoDelete(store, buildModel(store, dict), undo, todayKey()) },
+      });
+    },
+    [store, dict, show],
+  );
+
   const onDelete = (id: string) => {
     if (!today) return;
     const item = model.items.find((i) => i.id === id);
     const undo = deleteItem(store, model, id, today);
-    if (!undo || !item) return;
-    show(fmt(dict.deleted, { text: item.text.slice(0, 40) }), {
-      action: {
-        label: dict.undo,
-        run: () => {
-          const m = buildModel(store, dict);
-          undoDelete(store, m, undo, todayKey());
-        },
-      },
-    });
+    if (undo && item) offerUndo(item, undo);
   };
+
+  // WebMCP: the same actions as structured tools for AI agents in the browser (no-op where unsupported)
+  const todayRef = useRef(today);
+  todayRef.current = today;
+  useEffect(() => {
+    if (ssr) return;
+    return registerAgentTools({ store, dict, today: () => todayRef.current, onDelete: offerUndo });
+  }, [ssr, store, dict, offerUndo]);
 
   const onMove = (from: number, to: number, viaKeyboard: boolean) => {
     const item = model.items[from];

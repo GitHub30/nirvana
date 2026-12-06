@@ -121,8 +121,15 @@ describe('editing', () => {
     expect(buildModel(s, ja).items.map((i) => i.id)).not.toContain('d05');
   });
 
-  it('ids are 8 base-36 characters', () => {
-    for (let i = 0; i < 50; i++) expect(newId()).toMatch(/^[a-z0-9]{8}$/);
+  it('ids are 10 base-32 characters and valid item ids', () => {
+    const ids = new Set<string>();
+    for (let i = 0; i < 200; i++) {
+      const id = newId();
+      expect(id).toMatch(/^[0-9a-v]{10}$/);
+      expect(ID_RE.test(id)).toBe(true);
+      ids.add(id);
+    }
+    expect(ids.size).toBe(200);
   });
 });
 

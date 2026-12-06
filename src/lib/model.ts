@@ -182,11 +182,12 @@ export function itemStats(model: Model, today: string, n = 30): { basis: number;
 
 // ---------------------------------------------------------------- mutations
 
+/** 10 random base-32 characters (50 bits), within ID_RE. */
 export function newId(): string {
-  const bytes = new Uint8Array(8);
+  const bytes = new Uint8Array(10);
   crypto.getRandomValues(bytes);
   let s = '';
-  for (const b of bytes) s += (b % 36).toString(36);
+  for (const b of bytes) s += (b & 31).toString(32);
   return s;
 }
 
@@ -194,7 +195,7 @@ export function normalizeText(text: string): string {
   return text.replace(/\s+/g, ' ').trim().slice(0, MAX_TEXT);
 }
 
-function touchTodayTotal(store: Store, model: Model, today: string, count: number): [string, KvValue][] {
+function touchTodayTotal(model: Model, today: string, count: number): [string, KvValue][] {
   return model.totals.has(today) || model.checked.has(today) ? [[`n:${today}`, count]] : [];
 }
 
@@ -212,7 +213,7 @@ export function addItem(store: Store, model: Model, text: string, today: string)
   store.setMany([
     [`i:${id}`, { t }],
     ['o', [...model.items.map((i) => i.id), id]],
-    ...touchTodayTotal(store, model, today, model.items.length + 1),
+    ...touchTodayTotal(model, today, model.items.length + 1),
   ]);
   return id;
 }
@@ -225,20 +226,27 @@ export function editItem(store: Store, model: Model, id: string, text: string): 
   return true;
 }
 
+/** What undoDelete needs to put a deleted item back. */
+export interface DeletedItem {
+  id: string;
+  value: KvValue;
+  order: string[];
+}
+
 /** Deletes an item; returns what is needed to undo. */
-export function deleteItem(store: Store, model: Model, id: string, today: string): { id: string; value: KvValue; order: string[] } | null {
+export function deleteItem(store: Store, model: Model, id: string, today: string): DeletedItem | null {
   const prev = store.get(`i:${id}`);
   if (prev === undefined || prev === null) return null;
   const order = model.items.map((i) => i.id);
   store.setMany([
     [`i:${id}`, null],
     ['o', order.filter((x) => x !== id)],
-    ...touchTodayTotal(store, model, today, model.items.length - 1),
+    ...touchTodayTotal(model, today, model.items.length - 1),
   ]);
   return { id, value: prev, order };
 }
 
-export function undoDelete(store: Store, model: Model, undo: { id: string; value: KvValue; order: string[] }, today: string): void {
+export function undoDelete(store: Store, model: Model, undo: DeletedItem, today: string): void {
   const current = model.items.map((i) => i.id);
   // Keep items added meanwhile, restore the previous position of the deleted one.
   const order = undo.order.filter((x) => x === undo.id || current.includes(x));
@@ -246,7 +254,7 @@ export function undoDelete(store: Store, model: Model, undo: { id: string; value
   store.setMany([
     [`i:${undo.id}`, undo.value],
     ['o', order],
-    ...touchTodayTotal(store, model, today, model.items.length + 1),
+    ...touchTodayTotal(model, today, model.items.length + 1),
   ]);
 }
 
@@ -264,7 +272,7 @@ export function resetItems(store: Store, model: Model, today: string): void {
   for (const it of model.items) if (!DEFAULT_IDS.includes(it.id)) pairs.push([`i:${it.id}`, null]);
   for (const id of DEFAULT_IDS) pairs.push([`i:${id}`, { k: id }]);
   pairs.push(['o', DEFAULT_IDS]);
-  pairs.push(...touchTodayTotal(store, model, today, DEFAULT_IDS.length));
+  pairs.push(...touchTodayTotal(model, today, DEFAULT_IDS.length));
   store.setMany(pairs);
 }
 
