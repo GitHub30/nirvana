@@ -126,6 +126,15 @@ export class ApiError extends Error {
   }
 }
 
+/** Ends the session on the server too (best effort: the local sign-out happens regardless). */
+export async function revokeSession(token: string): Promise<void> {
+  try {
+    await fetch(`${API_BASE}/api/logout`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+  } catch {
+    /* offline: the token still expires on its own */
+  }
+}
+
 /** Exchanges a Google ID token for an app session (verified server-side). */
 export async function exchangeCredential(credential: string): Promise<Session> {
   const res = await fetch(`${API_BASE}/api/auth/google`, {

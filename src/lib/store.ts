@@ -1,6 +1,10 @@
-import { type Change, encodeValue, incomingWins, isValidEntry, isValidTimestamp, type KvValue } from './kv';
+import { type Change, encodeValue, incomingWins, isValidEntry, isValidStamp, type KvValue, repairValue } from './kv';
 
 export const STORAGE_KEY = 'nirvana:v1:kv';
+
+/** a device clock that moves this much against the monotonic clock was set (or the device slept) */
+const CLOCK_JUMP_MS = 60_000;
+const hasMonotonicClock = () => typeof performance !== 'undefined' && typeof performance.now === 'function';
 
 interface Entry {
   v: KvValue;
@@ -31,8 +35,25 @@ export class Store {
   /** Increments on every change; used to memoize derived data. */
   version = 0;
   onError: StoreErrorHandler = () => {};
+  /** server clock minus device clock (ms), learned while syncing; local edits are stamped with server time */
+  private clockOffset = 0;
+  /** device clock minus the monotonic clock when the offset was learned: if that changes, the device clock was set */
+  private clockBase = 0;
 
   constructor(private storage: Storage | null) {}
+
+  /** The time used to stamp local edits. */
+  now(): number {
+    const t = Date.now();
+    // the offset was measured against the old device time: until the next sync measures again, trust the device
+    if (this.clockOffset && hasMonotonicClock() && Math.abs(t - performance.now() - this.clockBase) > CLOCK_JUMP_MS) this.clockOffset = 0;
+    return t + this.clockOffset;
+  }
+
+  setClockOffset(ms: number): void {
+    this.clockOffset = Number.isFinite(ms) ? Math.round(ms) : 0;
+    this.clockBase = hasMonotonicClock() ? Date.now() - performance.now() : 0;
+  }
 
   get size(): number {
     return this.map.size;
@@ -77,6 +98,9 @@ export class Store {
       if (!cur || incomingWins(u, s, cur.u, cur.s)) {
         this.map.set(k, { v, u, s, ...(d ? { d: 1 as const } : {}) });
         changed = true;
+      } else if (d && !cur.d && cur.u === u && cur.s === s) {
+        // the same version, still waiting to be pushed in the other tab: keep it pending here too
+        cur.d = 1;
       }
     }
     if (changed) this.emit(false);
@@ -98,9 +122,12 @@ export class Store {
       const out: PersistedEntry[] = [];
       for (const row of data.e) {
         if (!Array.isArray(row) || row.length < 3) continue;
-        const [k, v, u, d] = row;
-        if (typeof k !== 'string' || !isValidEntry(k, v) || !isValidTimestamp(u, Date.now() + 365 * 86_400_000)) continue;
-        out.push([k, v, u, d === 1 ? 1 : 0]);
+        const [k, raw, u, d] = row;
+        if (typeof k !== 'string') continue;
+        // no upper bound on u: a device clock that is far behind must never make saved data disappear
+        const v = repairValue(k, raw);
+        if (!isValidEntry(k, v) || !isValidStamp(u)) continue;
+        out.push([k, v, u, d === 1 || v !== raw ? 1 : 0]);
       }
       return out;
     } catch {
@@ -111,7 +138,7 @@ export class Store {
   /** Sets values locally (marks dirty). Timestamps are monotonic per key. */
   setMany(pairs: ReadonlyArray<readonly [string, KvValue]>): void {
     if (!pairs.length) return;
-    const now = Date.now();
+    const now = this.now();
     for (const [k, v] of pairs) {
       if (!isValidEntry(k, v)) throw new Error(`invalid entry ${k}`);
       const cur = this.map.get(k);
@@ -142,11 +169,13 @@ export class Store {
    */
   applyRemote(changes: ReadonlyArray<Change>, opts: { markDirty?: boolean } = {}): number {
     let n = 0;
-    const horizon = Date.now() + 365 * 86_400_000;
     for (const change of changes) {
       if (!Array.isArray(change)) continue;
-      const [k, v, u] = change;
-      if (typeof k !== 'string' || !isValidEntry(k, v) || !isValidTimestamp(u, horizon)) continue;
+      const [k, raw, u] = change;
+      if (typeof k !== 'string') continue;
+      // the server already bounded u by its clock; this device's clock is not a reliable judge
+      const v = repairValue(k, raw);
+      if (!isValidEntry(k, v) || !isValidStamp(u)) continue;
       const s = encodeValue(v);
       const cur = this.map.get(k);
       if (!cur || incomingWins(u, s, cur.u, cur.s)) {
@@ -191,6 +220,23 @@ export class Store {
   markAllDirty(): void {
     for (const e of this.map.values()) e.d = 1;
     this.scheduleSave();
+  }
+
+  /**
+   * Re-stamps entries dated after `limit` (the server refuses them) with `to`, and marks them
+   * pending. Such stamps come from a device clock that ran fast, or from an imported file.
+   * Returns the keys that were re-stamped.
+   */
+  rebaseFuture(limit: number, to: number): Set<string> {
+    const keys = new Set<string>();
+    for (const [k, e] of this.map) {
+      if (e.u <= limit) continue;
+      e.u = to;
+      e.d = 1;
+      keys.add(k);
+    }
+    if (keys.size) this.emit(true);
+    return keys;
   }
 
   exportAll(): Change[] {

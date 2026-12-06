@@ -84,7 +84,7 @@ describe('sync between devices', () => {
   it('propagates checks and edits', async () => {
     const a = await device();
     const b = await device();
-    toggleCheck(a.store, a.model(), TODAY, 'd01', true);
+    toggleCheck(a.store, a.model(), TODAY, 'd01', true, TODAY);
     editItem(a.store, a.model(), 'd02', '思いやりを持つ');
     await a.sync();
     expect(a.store.hasDirty()).toBe(false);
@@ -115,7 +115,7 @@ describe('sync between devices', () => {
     // 120 days × 22 items = 2640 dirty checks (> 1000 per request)
     for (let i = 0; i < 120; i++) {
       const date = new Date(Date.UTC(2026, 0, 1) + i * 86_400_000).toISOString().slice(0, 10);
-      for (const id of DEFAULT_IDS) toggleCheck(a.store, a.model(), date, id, true);
+      for (const id of DEFAULT_IDS) toggleCheck(a.store, a.model(), date, id, true, TODAY);
     }
     requests = 0;
     await a.sync();
@@ -128,7 +128,7 @@ describe('sync between devices', () => {
   it('a device whose session was revoked stops and reports it', async () => {
     const a = await device();
     env.DB.raw.prepare('UPDATE users SET gen = gen + 1').run();
-    toggleCheck(a.store, a.model(), TODAY, 'd01', true);
+    toggleCheck(a.store, a.model(), TODAY, 'd01', true, TODAY);
     await a.sync();
     expect(a.unauthorized).toBe(1);
     expect(a.store.hasDirty()).toBe(true); // nothing lost: it is pushed after signing in again
@@ -151,7 +151,7 @@ describe('sync between devices', () => {
       else if (op === 1 && item) editItem(d.store, m, item.id, `edit ${step}`);
       else if (op === 2 && item && m.items.length > 3) deleteItem(d.store, m, item.id, TODAY);
       else if (op === 3 && m.items.length > 1) moveItem(d.store, m, rand(m.items.length), rand(m.items.length));
-      else if (item) toggleCheck(d.store, m, date, item.id, rand(2) === 1);
+      else if (item) toggleCheck(d.store, m, date, item.id, rand(2) === 1, TODAY);
       if (rand(4) === 0) await devices[rand(devices.length)]!.sync();
       if (rand(10) === 0) await vi.advanceTimersByTimeAsync(1); // let clocks move on now and then
     }

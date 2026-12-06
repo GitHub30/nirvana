@@ -27,6 +27,26 @@
 キーごとに最終更新時刻の新しいほうが勝ちます（last-writer-wins、同時刻は値の比較で決定）。
 ブラウザの localStorage に保存し、ログイン中は変更分だけを Worker と送受信します（`(rev, key)` カーソル）。
 
+- 端末の時計がずれていても同期できるよう、サーバー時刻との差を覚えて編集の時刻に使います。
+  サーバーは 24 時間より先の時刻を受け付けず、端末は拒否された分をサーバー時刻で付け直して送り直します。
+- 「クラウドのデータを削除」の後に作り直されたアカウントは `epoch` で見分け、古いカーソルの端末は最初から取り直します。
+- 新しい項目は並び順 `o` に書き込まない（項目 ID が作成時刻順）ので、別の端末での並べ替えを打ち消しません。
+
+#### 利用量の上限（Cloudflare 無料枠の保護）
+
+D1 の無料枠（1 日あたり書き込み 10 万行・読み取り 500 万行、容量 500 MB）を 1 つのアカウントで使い切れないよう、
+アカウントごとに上限があります（`worker/src/db.ts`）。
+
+| 上限 | 値 |
+| --- | --- |
+| 1 日（UTC）の書き込み | 10,000 行（項目 1 件 = 本体と索引の 2 行。実際に変わる行だけを数える） |
+| 1 日（UTC）の読み取り | 200,000 行 |
+| 保存できる件数 / 容量 | 50,000 件 / 8 MB |
+| リクエスト | 1 分あたり 60 回（同期はアカウントごと、ログインは IP とアカウントごと） |
+
+書き込みの上限を超えた変更は端末に残り、翌日（UTC 0 時）に続きを送ります。その間も受信は続きます。
+多数の Google アカウントを使った攻撃までは防げないため、利用者が増えたら有料プランや Turnstile などを検討してください。
+
 ## 開発
 
 ```bash
@@ -38,6 +58,14 @@ npm run build        # dist/ に 5 言語のページを出力
 npm run test:e2e     # build 後に実行（preview サーバーを自動起動）
 ```
 
+ローカルの同期 API で試す場合は、開発用の OAuth クライアントを別に作り（本番のクライアントには本番のオリジンだけを登録）、
+`worker/.dev.vars.example` を `worker/.dev.vars` にコピーして値を入れてから次を実行します。
+
+```bash
+(cd worker && npx wrangler dev)   # http://localhost:8787
+VITE_API_BASE=http://localhost:8787 VITE_GOOGLE_CLIENT_ID=<開発用クライアント ID> npm run dev
+```
+
 画像（アイコン、OGP、PWA スクリーンショット）は `npm run assets`、
 スクリーンショットは `npm run build && npm run preview` の後に `node scripts/gen-assets.mjs screenshots` で再生成します。
 
@@ -46,7 +74,10 @@ npm run test:e2e     # build 後に実行（preview サーバーを自動起動�
 ### GitHub Pages
 
 `.github/workflows/deploy.yml` が型チェック・テスト・ビルド・E2E のあと `dist/` を公開します。
-リポジトリの Settings → Pages → Source を **GitHub Actions** にしてください。
+公開するのはデフォルトブランチだけで、ほかのブランチはテストのみです。
+リポジトリの Settings → Pages → Source を **GitHub Actions** にし、
+Settings → Environments → `github-pages` の Deployment branches もデフォルトブランチだけに制限してください
+（ワークフローの条件はブランチ側で書き換えられますが、環境の制限は書き換えられません）。
 
 ### 同期 API（Cloudflare Worker）
 
@@ -58,20 +89,29 @@ npx wrangler secret put SESSION_SECRET   # ランダムな 32 文字以上
 npx wrangler deploy
 ```
 
-`wrangler.toml` の `ALLOWED_ORIGINS` に許可するオリジン、`GOOGLE_CLIENT_ID` に OAuth クライアント ID を設定します。
+`wrangler.toml` の `ALLOWED_ORIGINS` に許可するオリジン（本番のみ）、`GOOGLE_CLIENT_ID` に OAuth クライアント ID を設定します。
 
 ### Google ログイン
 
 Google Cloud Console の OAuth クライアントで、承認済みの JavaScript 生成元に次を追加してください。
 
 - `https://github30.github.io`
-- ローカルで試す場合: `http://localhost` と `http://localhost:4173`
+
+ローカル（`http://localhost:5173` など）は開発用の別クライアントに登録してください。
+
+### 同じオリジンの別ページについて
+
+`*.github.io` では、同じアカウントのすべてのリポジトリのページが 1 つのオリジン（`https://github30.github.io`）を共有します。
+同じオリジンの別のページは localStorage（記録とログイン情報）を読み書きできます。
+Service Worker はキャッシュ済みのファイルをビルド時の SHA-256 と照合し、書き換えられたものは使いません。
+それでも記録とログイン情報は守れないため、本番では独自ドメイン（または専用の Pages アカウント）での公開をおすすめします。
 
 ## プライバシー
 
 記録は端末内に保存されます。ログインした場合だけ、同期のために Cloudflare（D1）へ保存します。
 サーバーに保存するのは Google アカウント ID と記録のみで、名前・メールアドレス・写真は保存しません。
 設定画面の「クラウドのデータを削除」でサーバー上のデータをすべて削除できます。
+ログアウトするとそのセッションはサーバー側でも無効になります。セッションの期限は 30 日で、使っている間は自動で延びますが、ログインから 90 日で切れます。
 
 ## ライセンス
 

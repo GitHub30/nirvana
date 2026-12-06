@@ -163,7 +163,7 @@ export function agentTools(host: AgentHost): AgentTool[] {
         if (typeof input.checked !== 'boolean') throw new ToolError('checked must be true or false.');
         const m = model();
         const item = findItem(m, input.item);
-        toggleCheck(host.store, m, date, item.id, input.checked);
+        toggleCheck(host.store, m, date, item.id, input.checked, requireToday(host));
         const { done, total } = day(model(), date);
         return { date, item: { id: item.id, text: item.text }, checked: input.checked, done, total };
       },

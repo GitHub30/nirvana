@@ -134,6 +134,8 @@ test('sign in on two devices, sync both ways, sign out, delete cloud data', asyn
   await a.keyboard.press('Escape');
   await expect(a.getByRole('checkbox').nth(5)).toBeChecked();
   expect(await a.evaluate(() => (window as unknown as { __autoSelectDisabled?: boolean }).__autoSelectDisabled)).toBe(true);
+  // ...and ends A's session on the server too (B's keeps working)
+  await expect.poll(() => (env.DB.raw.prepare('SELECT count(*) AS n FROM revoked').get() as { n: number }).n).toBe(1);
 
   // B deletes the cloud copy: nothing is left on the server, B keeps its local data
   b.on('dialog', (d) => d.accept());

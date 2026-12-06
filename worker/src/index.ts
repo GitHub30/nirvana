@@ -1,16 +1,45 @@
-import { type Change, encodeValue, isValidEntry, isValidTimestamp } from '../../src/lib/kv';
-import { type Cursor, deleteUser, getUser, pull, push, type Row, upsertUser } from './db';
+import { type Change, encodeValue, incomingWins, isValidEntry, isValidTimestamp } from '../../src/lib/kv';
+import {
+  byteLength,
+  chargeReads,
+  currentRows,
+  type Cursor,
+  DAILY_READ_LIMIT,
+  DAILY_WRITE_LIMIT,
+  deleteUser,
+  getUser,
+  MAX_BYTES,
+  MAX_KEYS,
+  nextUtcDay,
+  pull,
+  push,
+  READ_CHARGE_MIN,
+  revokeSession,
+  type Row,
+  type User,
+  upsertUser,
+  usedToday,
+  utcDay,
+} from './db';
 import { AuthError, verifyGoogleIdToken } from './google';
-import { assertSecret, newClaims, SESSION_REFRESH_AFTER_S, type SessionClaims, signSession, verifySession } from './session';
+import { assertSecret, newClaims, renewClaims, SESSION_REFRESH_AFTER_S, type SessionClaims, signSession, verifySession } from './session';
 import type { Env } from './types';
 
 /**
  * 涅槃 Nirvana sync API (Cloudflare Workers + D1)
  *
- *   POST   /api/auth/google  {credential}           → {token, exp, sub, user}
- *   POST   /api/sync         {cursor, changes}      → {cursor, changes, more, rejected, token?, exp?}
- *   DELETE /api/account                             → {ok}
- *   GET    /api/health                              → {ok}
+ *   POST   /api/auth/google  {credential}                 → {token, exp, sub, user}
+ *   POST   /api/sync         {v: 2, cursor, epoch?, changes}
+ *                            → {cursor, changes, more, epoch, now, rejected, reset?, deferred?, quotaResetAt?, token?, exp?}
+ *   POST   /api/logout                                    → {ok}
+ *   DELETE /api/account                                   → {ok}
+ *   GET    /api/health                                    → {ok}
+ *
+ * Sync: the device pushes its pending changes and pulls everything written after its cursor.
+ *   rejected  keys the server refuses (invalid, dated too far ahead, or over the storage cap)
+ *   deferred  keys not written because the daily budget is used up; send them again after quotaResetAt
+ *   reset     the account was deleted and created again since `epoch`: the pull started over
+ *   now       the server clock (ms), so a device whose clock is off can stamp its edits correctly
  */
 
 const MAX_AUTH_BODY = 8 * 1024;
@@ -21,10 +50,13 @@ export class HttpError extends Error {
   constructor(
     public status: number,
     public code: string,
+    public extra: Record<string, unknown> = {},
   ) {
     super(code);
   }
 }
+
+const quotaExceeded = (nowMs: number) => new HttpError(429, 'quota_exceeded', { quotaResetAt: nextUtcDay(nowMs) });
 
 const BASE_HEADERS = {
   'Content-Type': 'application/json; charset=utf-8',
@@ -110,6 +142,13 @@ async function authenticate(req: Request, env: Env, nowMs: number): Promise<Sess
   return claims;
 }
 
+/** The account of a live session: not deleted since the token was issued, not signed out. */
+async function authorize(env: Env, claims: SessionClaims): Promise<User> {
+  const user = await getUser(env.DB, claims.sub, claims.sid);
+  if (!user || user.gen !== claims.gen || user.revoked) throw new HttpError(401, 'unauthorized');
+  return user;
+}
+
 // ---------------------------------------------------------------- handlers
 
 async function handleAuth(req: Request, env: Env, nowMs: number): Promise<Response> {
@@ -124,6 +163,8 @@ async function handleAuth(req: Request, env: Env, nowMs: number): Promise<Respon
     }
     throw e;
   }
+  // one Google credential stays valid for an hour: replaying it must not mint sessions without limit
+  await rateLimit(env, `auth-sub:${profile.sub}`);
   const gen = await upsertUser(env.DB, profile.sub, nowMs);
   const claims = newClaims(profile.sub, gen, nowMs);
   return json({
@@ -145,51 +186,135 @@ function parseCursor(c: unknown): Cursor {
 async function handleSync(req: Request, env: Env, nowMs: number): Promise<Response> {
   const claims = await authenticate(req, env, nowMs);
   await rateLimit(env, `sync:${claims.sub}`);
-  const user = await getUser(env.DB, claims.sub);
-  if (!user || user.gen !== claims.gen) throw new HttpError(401, 'unauthorized');
-
-  const body = (await readJson(req, MAX_SYNC_BODY)) as { cursor?: unknown; changes?: unknown } | null;
-  if (!body || typeof body !== 'object') throw new HttpError(400, 'bad_request');
-  const cursor = parseCursor(body.cursor);
+  const body = (await readJson(req, MAX_SYNC_BODY)) as { v?: unknown; cursor?: unknown; epoch?: unknown; changes?: unknown } | null;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'bad_request');
+  let cursor = parseCursor(body.cursor);
   const changes = body.changes ?? [];
   if (!Array.isArray(changes) || changes.length > MAX_PUSH) throw new HttpError(400, 'bad_changes');
+  if (body.epoch !== undefined && !Number.isSafeInteger(body.epoch)) throw new HttpError(400, 'bad_epoch');
+  // clients from before deferred writes existed would drop what the server does not take
+  const legacy = body.v !== 2;
 
-  // invalid entries are skipped (and counted) rather than failing the whole batch,
+  const user = await authorize(env, claims);
+  const today = utcDay(nowMs);
+  if (usedToday(user.read_day, user.read_used, today) >= DAILY_READ_LIMIT) throw quotaExceeded(nowMs);
+
+  // the account was deleted and created again since this device synced: its cursor means nothing now
+  const reset = body.epoch !== undefined ? body.epoch !== user.epoch : cursor[0] > user.rev;
+  if (reset) cursor = [0, ''];
+
+  // invalid entries are refused one by one rather than failing the whole batch,
   // so one bad entry can never block a device from syncing
-  const rows: Row[] = [];
-  let rejected = 0;
+  const incoming = new Map<string, Row>();
+  const rejected: string[] = [];
+  let rejectedCount = 0;
   for (const c of changes as unknown[]) {
     if (Array.isArray(c) && c.length === 3) {
       const [k, v, u] = c as [unknown, unknown, unknown];
       if (typeof k === 'string' && isValidEntry(k, v) && isValidTimestamp(u, nowMs)) {
-        rows.push([k, encodeValue(v), u]);
+        const s = encodeValue(v);
+        const prev = incoming.get(k);
+        if (!prev || incomingWins(u, s, prev[2], prev[1])) incoming.set(k, [k, s, u]);
         continue;
       }
+      if (typeof k === 'string' && k.length <= 64) rejected.push(k);
     }
-    rejected++;
+    rejectedCount++;
   }
 
-  if (!(await push(env.DB, claims.sub, rows, nowMs))) throw new HttpError(429, 'quota_exceeded');
+  // only entries that win last-writer-wins are written, and only they count against the budget
+  let reads = 0;
+  const deferred: string[] = [];
+  let written: { rev: number; lastKey: string } | null = null;
+  if (incoming.size) {
+    const current = await currentRows(env.DB, claims.sub, [...incoming.keys()]);
+    reads += READ_CHARGE_MIN + 2 * incoming.size;
+    const budget = DAILY_WRITE_LIMIT - usedToday(user.quota_day, user.quota_used, today);
+    const rows: Row[] = [];
+    let keys = 0;
+    let bytes = 0;
+    for (const row of incoming.values()) {
+      const [k, s, u] = row;
+      const cur = current.get(k);
+      if (cur && !incomingWins(u, s, cur.u, cur.v)) continue; // the server has this version or a newer one
+      const newKeys = cur ? 0 : 1;
+      const newBytes = cur ? byteLength(s) - byteLength(cur.v) : byteLength(k) + byteLength(s);
+      if ((newKeys && user.key_count + keys + newKeys > MAX_KEYS) || (newBytes > 0 && user.bytes_used + bytes + newBytes > MAX_BYTES)) {
+        rejected.push(k);
+        rejectedCount++;
+        continue;
+      }
+      // the account row once per batch, then two rows (entry and index) per entry
+      if (1 + 2 * (rows.length + 1) > budget) {
+        deferred.push(k);
+        continue;
+      }
+      rows.push(row);
+      keys += newKeys;
+      bytes += newBytes;
+    }
+    if (legacy && deferred.length) throw quotaExceeded(nowMs);
+    if (rows.length) {
+      const rev = await push(env.DB, claims.sub, user.gen, { rows, writes: 1 + 2 * rows.length, reads, keys, bytes }, nowMs);
+      if (rev === null) {
+        // the budget ran out meanwhile (another device of the account pushed at the same time)
+        if (legacy) throw quotaExceeded(nowMs);
+        deferred.push(...rows.map(([k]) => k));
+      } else {
+        reads = 0; // recorded with the batch
+        written = { rev, lastKey: rows.reduce((max, [k]) => (k > max ? k : max), '') };
+      }
+    }
+  }
 
-  const { rows: newer, more } = await pull(env.DB, claims.sub, cursor);
+  const { rows: newer, more } = await pull(env.DB, claims.sub, cursor, written?.rev);
+  if (newer.length) reads += READ_CHARGE_MIN + 2 * newer.length;
+  if (reads) await chargeReads(env.DB, claims.sub, reads, nowMs);
   const out: Change[] = [];
   for (const r of newer) out.push([r.k, JSON.parse(r.v), r.u]);
   const last = newer[newer.length - 1];
+  let next: Cursor = last ? [last.rev, last.k] : cursor;
+  // everything before this batch has been sent: the batch itself is what the device just pushed
+  if (written && !more) next = [written.rev, written.lastKey];
 
-  const res: Record<string, unknown> = { cursor: last ? [last.rev, last.k] : cursor, changes: out, more, rejected };
+  const res: Record<string, unknown> = {
+    cursor: next,
+    changes: out,
+    more,
+    epoch: user.epoch,
+    now: nowMs,
+    rejected: legacy ? rejectedCount : rejected,
+  };
+  if (reset) res.reset = true;
+  if (deferred.length) {
+    res.deferred = deferred;
+    res.quotaResetAt = nextUtcDay(nowMs);
+  }
   if (Math.floor(nowMs / 1000) - claims.iat > SESSION_REFRESH_AFTER_S) {
-    const fresh = newClaims(claims.sub, claims.gen, nowMs);
-    res.token = await signSession(fresh, env.SESSION_SECRET);
-    res.exp = fresh.exp * 1000;
+    const renewed = renewClaims(claims, nowMs);
+    if (renewed.exp > claims.exp) {
+      res.token = await signSession(renewed, env.SESSION_SECRET);
+      res.exp = renewed.exp * 1000;
+    }
   }
   return json(res);
+}
+
+async function handleLogout(req: Request, env: Env, nowMs: number): Promise<Response> {
+  const claims = await authenticate(req, env, nowMs);
+  await rateLimit(env, `sync:${claims.sub}`);
+  const user = await getUser(env.DB, claims.sub, claims.sid);
+  // a session of a deleted account, or one already ended, is over anyway
+  if (user && user.gen === claims.gen && !user.revoked) {
+    if (!(await revokeSession(env.DB, claims.sub, claims.gen, claims.sid, claims.exp, nowMs))) throw quotaExceeded(nowMs);
+  }
+  return json({ ok: true });
 }
 
 async function handleDelete(req: Request, env: Env, nowMs: number): Promise<Response> {
   const claims = await authenticate(req, env, nowMs);
   await rateLimit(env, `sync:${claims.sub}`);
-  const user = await getUser(env.DB, claims.sub);
-  if (!user || user.gen !== claims.gen) throw new HttpError(401, 'unauthorized');
+  await authorize(env, claims);
   await deleteUser(env.DB, claims.sub);
   return json({ ok: true });
 }
@@ -212,11 +337,12 @@ export async function handle(req: Request, env: Env, nowMs = Date.now()): Promis
     if (pathname === '/api/health' && req.method === 'GET') res = json({ ok: true });
     else if (pathname === '/api/auth/google' && req.method === 'POST') res = await handleAuth(req, env, nowMs);
     else if (pathname === '/api/sync' && req.method === 'POST') res = await handleSync(req, env, nowMs);
+    else if (pathname === '/api/logout' && req.method === 'POST') res = await handleLogout(req, env, nowMs);
     else if (pathname === '/api/account' && req.method === 'DELETE') res = await handleDelete(req, env, nowMs);
-    else if (['/api/health', '/api/auth/google', '/api/sync', '/api/account'].includes(pathname)) res = json({ error: 'method_not_allowed' }, 405);
+    else if (['/api/health', '/api/auth/google', '/api/sync', '/api/logout', '/api/account'].includes(pathname)) res = json({ error: 'method_not_allowed' }, 405);
     else res = json({ error: 'not_found' }, 404);
   } catch (e) {
-    if (e instanceof HttpError) res = json({ error: e.code }, e.status);
+    if (e instanceof HttpError) res = json({ error: e.code, ...e.extra }, e.status);
     else {
       console.error('unhandled error', e instanceof Error ? e.message : String(e));
       res = json({ error: 'internal' }, 500);

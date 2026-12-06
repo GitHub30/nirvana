@@ -121,15 +121,86 @@ describe('editing', () => {
     expect(buildModel(s, ja).items.map((i) => i.id)).not.toContain('d05');
   });
 
-  it('ids are 10 base-32 characters and valid item ids', () => {
-    const ids = new Set<string>();
+  it('ids are 15 base-32 characters, valid item ids, and sort by creation time', () => {
+    const ids: string[] = [];
     for (let i = 0; i < 200; i++) {
-      const id = newId();
-      expect(id).toMatch(/^[0-9a-v]{10}$/);
+      const id = newId(Date.now() + i);
+      expect(id).toMatch(/^[0-9a-v]{15}$/);
       expect(ID_RE.test(id)).toBe(true);
-      ids.add(id);
+      ids.push(id);
     }
-    expect(ids.size).toBe(200);
+    expect(new Set(ids).size).toBe(200);
+    expect([...ids].sort()).toEqual(ids);
+  });
+
+  it('adding an item never undoes a reorder made on another device', () => {
+    const a = fresh();
+    const b = fresh();
+    moveItem(a, buildModel(a, ja), 21, 0); // A: d22 to the top
+    vi.advanceTimersByTime(5);
+    const id = addItem(b, buildModel(b, ja), 'from B', TODAY)!; // B adds a bit later
+    for (const [from, to] of [[a, b], [b, a]] as const) to.applyRemote(from.exportAll());
+    for (const s of [a, b]) {
+      const ids = buildModel(s, ja).items.map((i) => i.id);
+      expect(ids[0]).toBe('d22');
+      expect(ids.at(-1)).toBe(id);
+    }
+    expect(b.get('o')).toEqual(a.get('o'));
+  });
+
+  it('items that are not in the order come last, oldest first', () => {
+    const s = fresh();
+    const later = addItem(s, buildModel(s, ja), 'later', TODAY)!;
+    s.applyRemote([['i:' + newId(Date.now() - 60_000), { t: 'earlier on another device' }, Date.now() + 1]]);
+    const texts = buildModel(s, ja).items.map((i) => i.text);
+    expect(texts.slice(-2)).toEqual(['earlier on another device', 'later']);
+    expect(later).toBe(buildModel(s, ja).items.at(-1)!.id);
+  });
+});
+
+describe('day totals', () => {
+  it('re-ticking a past day keeps the total it recorded', () => {
+    const s = fresh();
+    const D = '2026-12-01';
+    for (let i = 0; i < 11; i++) toggleCheck(s, buildModel(s, ja), D, DEFAULT_IDS[i]!, true, TODAY);
+    expect(dayStat(buildModel(s, ja), D, TODAY)).toEqual({ done: 11, total: 22, rate: 0.5 });
+    for (let i = 11; i < 22; i++) deleteItem(s, buildModel(s, ja), DEFAULT_IDS[i]!, TODAY);
+    for (let i = 0; i < 8; i++) addItem(s, buildModel(s, ja), `new ${i}`, TODAY);
+    toggleCheck(s, buildModel(s, ja), D, 'd01', false, TODAY);
+    toggleCheck(s, buildModel(s, ja), D, 'd01', true, TODAY);
+    expect(s.get(`n:${D}`)).toBe(22);
+    expect(dayStat(buildModel(s, ja), D, TODAY)).toEqual({ done: 11, total: 22, rate: 0.5 });
+  });
+
+  it('a past day without a record takes the current number of items', () => {
+    const s = fresh();
+    addItem(s, buildModel(s, ja), 'extra', TODAY);
+    toggleCheck(s, buildModel(s, ja), '2026-11-30', 'd01', true, TODAY);
+    expect(s.get('n:2026-11-30')).toBe(23);
+  });
+
+  it('deleting an item checked today takes its check off today, and undo puts it back', () => {
+    const s = fresh();
+    toggleCheck(s, buildModel(s, ja), TODAY, 'd01', true, TODAY);
+    toggleCheck(s, buildModel(s, ja), TODAY, 'd02', true, TODAY);
+    const undo = deleteItem(s, buildModel(s, ja), 'd01', TODAY)!;
+    let m = buildModel(s, ja);
+    expect(dayStat(m, TODAY, TODAY)).toEqual({ done: 1, total: 21, rate: 1 / 21 });
+    // seen tomorrow, the day still says 1 of 21
+    expect(dayStat(m, TODAY, '2026-12-07')).toEqual({ done: 1, total: 21, rate: 1 / 21 });
+    undoDelete(s, m, undo, TODAY);
+    m = buildModel(s, ja);
+    expect(m.items[0]!.id).toBe('d01');
+    expect(dayStat(m, TODAY, TODAY)).toEqual({ done: 2, total: 22, rate: 2 / 22 });
+  });
+
+  it('undo on a later day does not tick the item on the new day', () => {
+    const s = fresh();
+    toggleCheck(s, buildModel(s, ja), TODAY, 'd01', true, TODAY);
+    const undo = deleteItem(s, buildModel(s, ja), 'd01', TODAY)!;
+    undoDelete(s, buildModel(s, ja), undo, '2026-12-07');
+    expect(s.get('c:2026-12-07:d01')).toBeUndefined();
+    expect(buildModel(s, ja).items[0]!.id).toBe('d01');
   });
 });
 
@@ -141,13 +212,13 @@ describe('stats', () => {
 
     // three days in a row, then a gap
     for (const [date, n] of [['2026-12-01', 2], ['2026-12-03', 11], ['2026-12-04', 22], ['2026-12-05', 1]] as const) {
-      for (let i = 0; i < n; i++) toggleCheck(s, buildModel(s, ja), date, DEFAULT_IDS[i]!, true);
+      for (let i = 0; i < n; i++) toggleCheck(s, buildModel(s, ja), date, DEFAULT_IDS[i]!, true, TODAY);
     }
     m = buildModel(s, ja);
     expect(dayStat(m, '2026-12-03', TODAY)).toEqual({ done: 11, total: 22, rate: 0.5 });
     expect(dayStat(m, '2026-12-02', TODAY)).toBeNull();
     expect(currentStreak(m, TODAY)).toBe(3); // today empty → counts up to yesterday
-    toggleCheck(s, m, TODAY, 'd01', true);
+    toggleCheck(s, m, TODAY, 'd01', true, TODAY);
     m = buildModel(s, ja);
     expect(currentStreak(m, TODAY)).toBe(4);
     expect(bestStreak(m, TODAY)).toBe(4);
@@ -161,8 +232,8 @@ describe('stats', () => {
 
   it('unchecking everything keeps the day recorded at 0%', () => {
     const s = fresh();
-    toggleCheck(s, buildModel(s, ja), TODAY, 'd01', true);
-    toggleCheck(s, buildModel(s, ja), TODAY, 'd01', false);
+    toggleCheck(s, buildModel(s, ja), TODAY, 'd01', true, TODAY);
+    toggleCheck(s, buildModel(s, ja), TODAY, 'd01', false, TODAY);
     const m = buildModel(s, ja);
     expect(dayStat(m, TODAY, TODAY)).toEqual({ done: 0, total: 22, rate: 0 });
     expect(currentStreak(m, TODAY)).toBe(0);

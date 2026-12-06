@@ -9,7 +9,8 @@ preview_urls = false
 
 [vars]
 GOOGLE_CLIENT_ID = "628607829305-vaq4a7km6nbpht6jgoll3h6m8t5uhe21.apps.googleusercontent.com"
-ALLOWED_ORIGINS = "https://github30.github.io,http://localhost:4173,http://localhost:5173"
+# production only; local development sets its own origins in .dev.vars (see .dev.vars.example)
+ALLOWED_ORIGINS = "https://github30.github.io"
 
 [[d1_databases]]
 binding = "DB"

@@ -1,11 +1,11 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compareCodePoints, encodeValue, incomingWins } from '../../src/lib/kv';
 import { b64urlEncode, utf8 } from '../src/b64';
-import { DAILY_WRITE_LIMIT, PULL_LIMIT } from '../src/db';
+import { DAILY_READ_LIMIT, DAILY_WRITE_LIMIT, MAX_BYTES, MAX_KEYS, nextUtcDay, PULL_LIMIT, push, READ_CHARGE_MIN, upsertUser } from '../src/db';
 import { GOOGLE_JWKS_URL, resetGoogleKeyCache, verifyGoogleIdToken } from '../src/google';
 import { handle } from '../src/index';
-import { newClaims, signSession, verifySession } from '../src/session';
-import type { Env } from '../src/types';
+import { newClaims, renewClaims, SESSION_MAX_AGE_S, signSession, verifySession } from '../src/session';
+import type { Env, RateLimiter } from '../src/types';
 import { createTestD1 } from './d1';
 
 const CLIENT_ID = 'test-client.apps.googleusercontent.com';
@@ -124,6 +124,8 @@ describe('Google ID token verification', () => {
 describe('session tokens', () => {
   it('round-trips and rejects tampering, other secrets and expiry', async () => {
     const claims = newClaims('abc', 7, NOW);
+    expect(claims.sid).toMatch(/^[A-Za-z0-9_-]{22}$/);
+    expect(newClaims('abc', 7, NOW).sid).not.toBe(claims.sid);
     const token = await signSession(claims, SECRET);
     expect(await verifySession(token, SECRET, NOW)).toEqual(claims);
     expect(await verifySession(token, 'y'.repeat(48), NOW)).toBeNull();
@@ -133,6 +135,23 @@ describe('session tokens', () => {
     expect(await verifySession(`${v}.${payload}.`, SECRET, NOW)).toBeNull();
     expect(await verifySession(token, SECRET, claims.exp * 1000 + 1)).toBeNull();
   });
+
+  it('does not accept tokens without a session id (they could not be signed out)', async () => {
+    const { sid: _sid, auth: _auth, ...legacy } = newClaims('abc', 7, NOW);
+    expect(await verifySession(await signSession(legacy as never, SECRET), SECRET, NOW)).toBeNull();
+  });
+
+  it('renews with the same id but never beyond 90 days after signing in', async () => {
+    const first = newClaims('abc', 7, NOW);
+    const renewed = renewClaims(first, NOW + 10 * 86_400_000);
+    expect(renewed).toMatchObject({ sid: first.sid, auth: first.auth, exp: first.iat + 40 * 86_400 });
+    const late = renewClaims(first, NOW + 80 * 86_400_000);
+    expect(late.exp).toBe(first.auth + SESSION_MAX_AGE_S);
+    expect(await verifySession(await signSession(late, SECRET), SECRET, NOW + 80 * 86_400_000)).toEqual(late);
+    // a token claiming a longer life than that is refused even with a valid signature
+    const stretched = { ...late, exp: late.exp + 1 };
+    expect(await verifySession(await signSession(stretched, SECRET), SECRET, NOW + 80 * 86_400_000)).toBeNull();
+  });
 });
 
 // ---------------------------------------------------------------- API
@@ -140,6 +159,10 @@ describe('session tokens', () => {
 function makeEnv(): Env & { DB: ReturnType<typeof createTestD1> } {
   return { DB: createTestD1(), SESSION_SECRET: SECRET, GOOGLE_CLIENT_ID: CLIENT_ID, ALLOWED_ORIGINS: `${ORIGIN},http://localhost:4173` };
 }
+
+/** Rows written to the database so far (what D1 bills, minus index entries). */
+const totalChanges = (env: ReturnType<typeof makeEnv>) => (env.DB.raw.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
+const userRow = (env: ReturnType<typeof makeEnv>, sub = '1234567890') => env.DB.raw.prepare('SELECT * FROM users WHERE sub = ?').get(sub) as Record<string, number | string>;
 
 function req(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Request {
   return new Request(`https://nirvana-api.example.workers.dev${path}`, {
@@ -159,16 +182,32 @@ interface SyncBody {
   cursor: [number, string];
   changes: [string, unknown, number][];
   more: boolean;
-  rejected: number;
+  epoch: number;
+  now: number;
+  rejected: string[] | number;
+  reset?: boolean;
+  deferred?: string[];
+  quotaResetAt?: number;
   token?: string;
   exp?: number;
   error?: string;
 }
 
-async function sync(env: Env, token: string, cursor: unknown, changes: unknown[], now = NOW): Promise<{ status: number; body: SyncBody }> {
-  const res = await handle(req('POST', '/api/sync', { cursor, changes }, { Authorization: `Bearer ${token}` }), env, now);
+/** A sync request as the app sends it (`legacy`: as the app did before protocol 2). */
+async function sync(
+  env: Env,
+  token: string,
+  cursor: unknown,
+  changes: unknown[],
+  now = NOW,
+  opts: { epoch?: number; legacy?: boolean } = {},
+): Promise<{ status: number; body: SyncBody }> {
+  const body = { ...(opts.legacy ? {} : { v: 2 }), cursor, ...(opts.epoch !== undefined ? { epoch: opts.epoch } : {}), changes };
+  const res = await handle(req('POST', '/api/sync', body, { Authorization: `Bearer ${token}` }), env, now);
   return { status: res.status, body: (await res.json()) as SyncBody };
 }
+
+const dayKey = (start: number, i: number) => new Date(start + i * 86_400_000).toISOString().slice(0, 10);
 
 describe('API', () => {
   it('signs in with a Google credential and stores only the account id', async () => {
@@ -237,8 +276,9 @@ describe('API', () => {
       ['n:2026-12-06', 2, t],
     ]);
     expect(r.status).toBe(200);
-    expect(r.body.rejected).toBe(0);
-    expect(r.body.changes).toHaveLength(4); // own writes come back once
+    expect(r.body.rejected).toEqual([]);
+    expect(r.body.changes).toEqual([]); // the device has its own writes: they are not sent back
+    expect(r.body).toMatchObject({ more: false, now: NOW, epoch: expect.any(Number) });
     const cursorA = r.body.cursor;
 
     r = await sync(env, b.token, null, []);
@@ -254,7 +294,7 @@ describe('API', () => {
 
     // B edits (newer), A sends an older edit of the same key: B wins
     r = await sync(env, b.token, cursorB, [['i:x1', { t: '6時に起きる' }, t + 500]]);
-    expect(r.body.changes).toEqual([['i:x1', { t: '6時に起きる' }, t + 500]]);
+    expect(r.body.changes).toEqual([]);
     r = await sync(env, a.token, cursorA, [['i:x1', { t: '古い編集' }, t + 100]]);
     expect(r.body.changes).toEqual([['i:x1', { t: '6時に起きる' }, t + 500]]);
 
@@ -264,26 +304,40 @@ describe('API', () => {
     expect(again.body.cursor).toEqual(r.body.cursor);
   });
 
-  it('skips invalid entries instead of failing the batch', async () => {
+  it('skips invalid entries instead of failing the batch, and names them', async () => {
     const env = makeEnv();
     const a = await signIn(env);
-    const r = await sync(env, a.token, null, [
+    const changes = [
       ['c:2026-02-30:d01', 1, NOW], // no such date
       ['c:2026-12-06:d01', 2, NOW], // not 0/1
       ['i:BAD', { t: 'x' }, NOW], // invalid id
       ['i:x1', { t: '   ' }, NOW], // blank text
       ['i:x2', { t: 'x'.repeat(501) }, NOW], // too long
       ['i:x3', { t: 'ok', extra: 1 }, NOW], // unexpected field
+      ['i:x4', { t: '\ud800'.repeat(500) }, NOW], // broken surrogate pairs (stored as 6-byte escapes)
+      ['i:x5', { t: 'a\u0000b' }, NOW], // control character
       ['o', ['a', 'a'], NOW], // duplicate ids
       ['zzz', 1, NOW], // unknown key
       ['c:2026-12-06:d02', 1, NOW + 2 * 86_400_000], // too far in the future
       ['c:2026-12-06:d03', 1, 0], // invalid timestamp
       'garbage',
       ['c:2026-12-06:d04', 1, NOW], // the only valid one
-    ]);
+    ];
+    let r = await sync(env, a.token, null, changes);
     expect(r.status).toBe(200);
-    expect(r.body.rejected).toBe(11);
-    expect(r.body.changes.map((c) => c[0])).toEqual(['c:2026-12-06:d04']);
+    expect(r.body.rejected).toEqual(changes.filter((c) => Array.isArray(c) && c[0] !== 'c:2026-12-06:d04').map((c) => c[0]));
+    expect(env.DB.raw.prepare('SELECT k FROM kv').all()).toEqual([{ k: 'c:2026-12-06:d04' }]);
+    // apps from before protocol 2 get the number
+    r = await sync(env, a.token, null, changes, NOW, { legacy: true });
+    expect(r.body.rejected).toBe(13);
+  });
+
+  it('tells a device whose clock runs fast what time it is', async () => {
+    const env = makeEnv();
+    const a = await signIn(env);
+    const r = await sync(env, a.token, null, [['c:2026-12-06:d01', 1, NOW + 25 * 3_600_000]]);
+    expect(r.body).toMatchObject({ rejected: ['c:2026-12-06:d01'], now: NOW });
+    expect(totalChanges(env)).toBe(1); // only the sign-in
   });
 
   it('rejects malformed sync bodies', async () => {
@@ -321,23 +375,137 @@ describe('API', () => {
     expect(rounds).toBe(Math.ceil(2500 / PULL_LIMIT));
   });
 
-  it('enforces the daily write budget', async () => {
+  it('enforces the daily write budget: writes what fits, defers the rest, keeps pulling', async () => {
     const env = makeEnv();
     const a = await signIn(env);
-    const batch = (n: number) =>
-      Array.from({ length: 1000 }, (_, i) => {
-        const day = new Date(Date.UTC(2020, 0, 1) + i * 86_400_000).toISOString().slice(0, 10);
-        return [`c:${day}:x${n}`, 1, NOW - 1000];
-      });
-    for (let n = 0; n < DAILY_WRITE_LIMIT / 1000; n++) expect((await sync(env, a.token, null, batch(n))).status).toBe(200);
-    const over = await sync(env, a.token, null, batch(99));
-    expect(over.status).toBe(429);
-    expect(env.DB.raw.prepare("SELECT count(*) AS n FROM kv WHERE k LIKE '%:x99'").get()).toEqual(expect.objectContaining({ n: 0 }));
+    const b = await signIn(env);
+    const batch = (n: number) => Array.from({ length: 1000 }, (_, i) => [`c:${dayKey(Date.UTC(2020, 0, 1), i)}:x${n}`, 1, NOW - 1000]);
+    let deferred: string[] = [];
+    let n = 0;
+    for (; !deferred.length; n++) {
+      const r = await sync(env, a.token, null, batch(n));
+      expect(r.status).toBe(200);
+      deferred = r.body.deferred ?? [];
+      if (deferred.length) expect(r.body.quotaResetAt).toBe(nextUtcDay(NOW));
+    }
+    // budget = account row + 2 rows (entry and index) per entry and batch
+    const stored = (env.DB.raw.prepare('SELECT count(*) AS n FROM kv').get() as { n: number }).n;
+    expect(stored + deferred.length).toBe(n * 1000);
+    expect(stored * 2 + n).toBeLessThanOrEqual(DAILY_WRITE_LIMIT);
+    // plus one row per request that recorded reads (each push here also pulled the earlier batches)
+    expect(Number(userRow(env).quota_used)).toBeGreaterThanOrEqual(stored * 2 + n);
+    expect(Number(userRow(env).quota_used)).toBeLessThanOrEqual(stored * 2 + 2 * n);
+    const notStored = env.DB.raw.prepare('SELECT count(*) AS n FROM kv WHERE k IN (SELECT value FROM json_each(?))').get(JSON.stringify(deferred)) as { n: number };
+    expect(notStored.n).toBe(0);
+
+    // over budget: a push writes nothing at all, but the device still gets what others wrote
+    const before = totalChanges(env);
+    const over = await sync(env, a.token, null, [['n:2026-12-06', 5, NOW]]);
+    expect(over.status).toBe(200);
+    expect(over.body.deferred).toEqual(['n:2026-12-06']);
+    expect(over.body.changes.length).toBeGreaterThan(0);
+    expect(totalChanges(env) - before).toBeLessThanOrEqual(1); // at most the read bookkeeping
+    expect((await sync(env, b.token, null, [])).body.changes).toHaveLength(PULL_LIMIT);
+    // re-sending what the server already has costs nothing
+    const same = await sync(env, a.token, null, batch(0).slice(0, 10));
+    expect(same.body.deferred).toBeUndefined();
+    // apps from before protocol 2 would drop deferred entries: they get the old answer
+    expect((await sync(env, a.token, null, [['n:2026-12-06', 5, NOW]], NOW, { legacy: true })).status).toBe(429);
+
     // a new UTC day resets the budget
-    expect((await sync(env, a.token, null, batch(99), NOW + 86_400_000)).status).toBe(200);
+    const next = await sync(env, a.token, null, deferred.map((k) => [k, 1, NOW - 1000]), NOW + 86_400_000);
+    expect(next.body.deferred).toBeUndefined();
+    expect((env.DB.raw.prepare('SELECT count(*) AS n FROM kv').get() as { n: number }).n).toBe(n * 1000);
   });
 
-  it('refreshes old session tokens', async () => {
+  it('a write batch that no longer fits the budget writes nothing (not even the account row)', async () => {
+    const env = makeEnv();
+    const a = await signIn(env);
+    const gen = (userRow(env).gen as number);
+    env.DB.raw.prepare("UPDATE users SET quota_day = '2026-12-06', quota_used = ?").run(DAILY_WRITE_LIMIT - 2);
+    const before = totalChanges(env);
+    const rev = await push(env.DB, '1234567890', gen, { rows: [['n:2026-12-06', '3', NOW]], writes: 3, reads: 0, keys: 1, bytes: 13 }, NOW);
+    expect(rev).toBeNull();
+    expect(totalChanges(env)).toBe(before);
+    expect(userRow(env).rev).toBe(0);
+    expect(a.token).toBeTruthy();
+  });
+
+  it('caps what one account can store', async () => {
+    const env = makeEnv();
+    const a = await signIn(env);
+    env.DB.raw.prepare('UPDATE users SET key_count = ?').run(MAX_KEYS - 1);
+    let r = await sync(env, a.token, null, [['c:2026-12-01:d01', 1, NOW], ['c:2026-12-02:d01', 1, NOW]]);
+    expect(r.body.rejected).toEqual(['c:2026-12-02:d01']);
+    // changing a stored entry still works when the account is full
+    r = await sync(env, a.token, null, [['c:2026-12-01:d01', 0, NOW + 1]]);
+    expect(r.body.rejected).toEqual([]);
+    expect(env.DB.raw.prepare("SELECT v FROM kv WHERE k = 'c:2026-12-01:d01'").get()).toEqual({ v: '0' });
+
+    env.DB.raw.prepare('UPDATE users SET key_count = 0, bytes_used = ?').run(MAX_BYTES - 100);
+    const long = { t: '涅'.repeat(400) }; // 1.2 kB
+    r = await sync(env, a.token, null, [['i:big', long, NOW]]);
+    expect(r.body.rejected).toEqual(['i:big']);
+    expect(Number(userRow(env).bytes_used)).toBe(MAX_BYTES - 100);
+  });
+
+  it('keeps count of stored keys and bytes', async () => {
+    const env = makeEnv();
+    const a = await signIn(env);
+    await sync(env, a.token, null, [['i:x1', { t: 'abc' }, NOW], ['c:2026-12-06:x1', 1, NOW]]);
+    await sync(env, a.token, null, [['i:x1', { t: 'abcdef' }, NOW + 1], ['i:x1', { t: 'older' }, NOW]]);
+    const actual = env.DB.raw.prepare('SELECT count(*) AS n, sum(length(CAST(k AS BLOB)) + length(CAST(v AS BLOB))) AS bytes FROM kv').get() as { n: number; bytes: number };
+    expect(userRow(env)).toMatchObject({ key_count: actual.n, bytes_used: actual.bytes });
+  });
+
+  it('enforces a daily read budget; small pulls with nothing new cost nothing', async () => {
+    const env = makeEnv();
+    const a = await signIn(env);
+    await sync(env, a.token, null, Array.from({ length: 1000 }, (_, i) => [`n:${dayKey(Date.UTC(2020, 0, 1), i)}`, 3, NOW - 1000]));
+    const quiet = totalChanges(env);
+    const tip = (await sync(env, a.token, null, [])).body.cursor; // 1000 rows: charged
+    expect(Number(userRow(env).read_used)).toBeGreaterThanOrEqual(2 * PULL_LIMIT);
+    const charged = totalChanges(env);
+    expect(charged - quiet).toBe(1);
+    for (let i = 0; i < 5; i++) await sync(env, a.token, tip, []);
+    expect(totalChanges(env)).toBe(charged); // nothing new: no bookkeeping either
+
+    let status = 200;
+    let calls = 0;
+    while (status === 200 && calls < 1000) {
+      const r = await sync(env, a.token, null, []);
+      status = r.status;
+      calls++;
+      if (status === 429) expect(r.body).toMatchObject({ error: 'quota_exceeded', quotaResetAt: nextUtcDay(NOW) });
+    }
+    expect(status).toBe(429);
+    expect(calls).toBeLessThanOrEqual(Math.ceil(DAILY_READ_LIMIT / (2 * PULL_LIMIT + READ_CHARGE_MIN)) + 1);
+    expect((await sync(env, a.token, null, [], NOW + 86_400_000)).status).toBe(200);
+  });
+
+  it('signing in again to an existing account writes nothing, and is rate limited per account', async () => {
+    const env = makeEnv();
+    const counts = new Map<string, number>();
+    env.RATE_LIMITER = {
+      limit: async ({ key }) => {
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+        return { success: (counts.get(key) ?? 0) <= 3 };
+      },
+    } satisfies RateLimiter;
+    const credential = await jwt(idClaims());
+    const signInWith = (ip: string) =>
+      handle(req('POST', '/api/auth/google', { credential }, { 'CF-Connecting-IP': ip }), env, NOW);
+    expect((await signInWith('192.0.2.1')).status).toBe(200);
+    const after = totalChanges(env);
+    expect((await signInWith('192.0.2.2')).status).toBe(200);
+    expect((await signInWith('192.0.2.3')).status).toBe(200);
+    expect(totalChanges(env)).toBe(after);
+    // the same credential from yet another address: the account's own limit applies
+    expect((await signInWith('192.0.2.4')).status).toBe(429);
+    expect(counts.get('auth-sub:1234567890')).toBe(4);
+  });
+
+  it('refreshes old session tokens, up to 90 days after signing in', async () => {
     const env = makeEnv();
     const a = await signIn(env);
     expect((await sync(env, a.token, null, [])).body.token).toBeUndefined();
@@ -346,6 +514,63 @@ describe('API', () => {
     expect(typeof r.body.token).toBe('string');
     expect(r.body.exp).toBe((Math.floor(later / 1000) + 30 * 86400) * 1000);
     expect((await sync(env, r.body.token!, null, [], later)).status).toBe(200);
+
+    // renewing every 29 days does not keep a session alive for ever
+    let token = a.token;
+    let t = NOW;
+    for (;;) {
+      t += 29 * 86_400_000;
+      const res = await sync(env, token, null, [], t);
+      if (res.status !== 200) break;
+      if (res.body.token) token = res.body.token;
+    }
+    expect(t).toBeLessThanOrEqual(NOW + (SESSION_MAX_AGE_S + 29 * 86_400) * 1000);
+    expect((await sync(env, token, null, [], NOW + SESSION_MAX_AGE_S * 1000)).status).toBe(401);
+  });
+
+  it('signing out ends that session (and only that one)', async () => {
+    const env = makeEnv();
+    const a = await signIn(env);
+    const b = await signIn(env);
+    const logout = (token: string, now = NOW) => handle(req('POST', '/api/logout', undefined, { Authorization: `Bearer ${token}` }), env, now);
+    expect((await logout(a.token)).status).toBe(200);
+    expect((await sync(env, a.token, null, [])).status).toBe(401);
+    expect((await sync(env, b.token, null, [])).status).toBe(200);
+    // signing out twice is fine and records nothing more
+    const before = totalChanges(env);
+    expect((await logout(a.token)).status).toBe(200);
+    expect(totalChanges(env)).toBe(before);
+    // a renewed token of the ended session does not bring it back
+    const renewedA = await signSession(renewClaims((await verifySession(a.token, SECRET, NOW))!, NOW + 2 * 86_400_000), SECRET);
+    expect((await sync(env, renewedA, null, [], NOW + 2 * 86_400_000)).status).toBe(401);
+    // the record is dropped once the session would have expired anyway
+    expect((env.DB.raw.prepare('SELECT count(*) AS n FROM revoked').get() as { n: number }).n).toBe(1);
+    const later = NOW + 31 * 86_400_000;
+    const renewedB = (await sync(env, b.token, null, [], NOW + 29 * 86_400_000)).body.token!;
+    expect((await logout(renewedB, later)).status).toBe(200);
+    expect(env.DB.raw.prepare('SELECT sid FROM revoked').all()).toEqual([{ sid: (await verifySession(renewedB, SECRET, later))!.sid }]);
+  });
+
+  it('starts over when the account was deleted and created again since the device synced', async () => {
+    const env = makeEnv();
+    const a = await signIn(env);
+    for (let i = 0; i < 5; i++) await sync(env, a.token, null, [[`c:2026-12-0${i + 1}:d01`, 1, NOW]]);
+    const old = await sync(env, a.token, null, []);
+    const { cursor: oldCursor, epoch: oldEpoch } = old.body;
+    expect(oldCursor[0]).toBe(5);
+
+    await handle(req('DELETE', '/api/account', undefined, { Authorization: `Bearer ${a.token}` }), env, NOW);
+    const again = await signIn(env, '1234567890', NOW + 1000);
+    await sync(env, again.token, null, [['c:2026-12-06:d02', 1, NOW + 1000]], NOW + 1000);
+
+    // a device that synced with the deleted account sends its old epoch and cursor
+    const r = await sync(env, again.token, oldCursor, [], NOW + 2000, { epoch: oldEpoch });
+    expect(r.body.reset).toBe(true);
+    expect(r.body.epoch).not.toBe(oldEpoch);
+    expect(r.body.changes.map((c) => c[0])).toEqual(['c:2026-12-06:d02']);
+    expect((await sync(env, again.token, r.body.cursor, [], NOW + 2000, { epoch: r.body.epoch })).body.reset).toBeUndefined();
+    // without an epoch (an app from before), a cursor the account never reached gives it away
+    expect((await sync(env, again.token, oldCursor, [], NOW + 2000)).body.reset).toBe(true);
   });
 
   it('deletes every row of the account and revokes its sessions', async () => {

@@ -8,9 +8,11 @@ on:
 permissions:
   contents: read
 
+# a newer push to a branch makes an older test run pointless; on the default branch runs queue
+# instead, so a deployment in progress is never cancelled
 concurrency:
-  group: pages-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
 
 jobs:
   build:
@@ -42,13 +44,22 @@ jobs:
           npx playwright test --trace off
 
       - uses: actions/upload-pages-artifact@v4
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         with:
           path: dist
 
+  # Only the default branch is published; other branches are tested only.
+  # (Also restrict the github-pages environment to the default branch in the repository settings:
+  # a branch can change this file, the environment rule it cannot.)
   deploy:
     name: Deploy
     needs: build
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
+    # one deployment at a time, in order, never cancelled half-way
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write

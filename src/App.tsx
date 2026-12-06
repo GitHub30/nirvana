@@ -15,6 +15,7 @@ import {
   initGsi,
   loadGsi,
   loadSession,
+  revokeSession,
   type Session,
   saveSession,
   setSignedOut,
@@ -28,6 +29,7 @@ import {
   addItem,
   buildModel,
   currentStreak,
+  dayStat,
   type DeletedItem,
   deleteItem,
   editItem,
@@ -130,8 +132,14 @@ export function App({ lang, store, ssr = false }: AppProps) {
     if (sync && sessionRef.current) sync.start(sessionRef.current);
   }, [sync]);
 
-  // push local changes shortly after they happen
-  useEffect(() => store.subscribe(() => sync?.schedule(1500)), [store, sync]);
+  // push local changes shortly after they happen (changes pulled from the server need no push)
+  useEffect(
+    () =>
+      store.subscribe(() => {
+        if (store.hasDirty()) sync?.schedule(1500);
+      }),
+    [store, sync],
+  );
 
   // ---------------------------------------------------------------- lifecycle
   useEffect(() => {
@@ -224,6 +232,7 @@ export function App({ lang, store, ssr = false }: AppProps) {
         const previous = sync?.lastSub ?? null;
         if (previous && previous !== s.sub) {
           if (!confirm(dict.switchAccountConfirm)) {
+            void revokeSession(s.token); // the session just created is not used
             if (gsiLoaded()) window.google?.accounts?.id?.disableAutoSelect();
             return;
           }
@@ -321,15 +330,18 @@ export function App({ lang, store, ssr = false }: AppProps) {
   // ---------------------------------------------------------------- derived values
   const viewDate = date ?? today;
   const checked = useMemo(() => (viewDate && model.checked.get(viewDate)) || new Set<string>(), [model, viewDate]);
-  const done = model.items.reduce((n, it) => n + (checked.has(it.id) ? 1 : 0), 0);
+  // same numbers as the history view: a past day is measured against the total it recorded
+  const stat = viewDate && today ? dayStat(model, viewDate, today) : null;
+  const total = stat?.total ?? model.items.length;
+  const done = stat?.done ?? 0;
   const streak = today ? currentStreak(model, today) : 0;
 
   // ---------------------------------------------------------------- actions
   const onToggle = (id: string, on: boolean) => {
-    if (!viewDate) return;
-    const willComplete = on && done + 1 === model.items.length;
-    toggleCheck(store, model, viewDate, id, on);
-    if (willComplete) show(dict.allDone);
+    if (!viewDate || !today) return;
+    toggleCheck(store, model, viewDate, id, on, today);
+    const after = dayStat(buildModel(store, dict), viewDate, today);
+    if (on && after && after.total > 0 && after.done >= after.total && done < total) show(dict.allDone);
   };
 
   const onAdd = (text: string) => {
@@ -429,7 +441,9 @@ export function App({ lang, store, ssr = false }: AppProps) {
   };
 
   const signOut = () => {
+    const s = sessionRef.current;
     sync?.stop(false);
+    if (s) void revokeSession(s.token);
     signOutLocal('user');
     show(dict.signedOut);
   };
@@ -501,7 +515,7 @@ export function App({ lang, store, ssr = false }: AppProps) {
 
         <div id="panel-check" role="tabpanel" aria-labelledby="tab-check" class="panel" hidden={view !== 'check'}>
           <DateNav dict={dict} locale={meta.locale} date={viewDate} today={today} onChange={setDate} />
-          <ProgressCard dict={dict} done={done} total={model.items.length} streak={streak} />
+          <ProgressCard dict={dict} done={done} total={total} streak={streak} />
           <Checklist
             dict={dict}
             items={model.items}

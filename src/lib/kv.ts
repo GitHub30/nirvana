@@ -37,6 +37,58 @@ export function isValidDateKey(s: string): boolean {
   return d <= dim;
 }
 
+// C0/C1 control characters (tab and newline included: item text is a single line)
+const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const CONTROL_RE_G = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/** Index of the first UTF-16 surrogate that is not part of a pair, or -1. */
+function loneSurrogateAt(s: string): number {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0xd800 || c > 0xdfff) continue;
+    if (c <= 0xdbff) {
+      const d = s.charCodeAt(i + 1);
+      if (d >= 0xdc00 && d <= 0xdfff) {
+        i++;
+        continue;
+      }
+    }
+    return i;
+  }
+  return -1;
+}
+
+/** Item text: one trimmed line of 1–MAX_TEXT UTF-16 units, no control characters or broken surrogate pairs. */
+export function isValidText(t: unknown): t is string {
+  return typeof t === 'string' && t.length <= MAX_TEXT && t.length > 0 && t.trim() === t && !CONTROL_RE.test(t) && loneSurrogateAt(t) < 0;
+}
+
+/** Turns any input into valid item text (or '' when nothing is left). */
+export function cleanText(text: string): string {
+  let t = text;
+  for (let i = loneSurrogateAt(t); i >= 0; i = loneSurrogateAt(t)) t = t.slice(0, i) + t.slice(i + 1);
+  t = t.replace(CONTROL_RE_G, ' ').replace(/\s+/g, ' ').trim();
+  if (t.length > MAX_TEXT) {
+    t = t.slice(0, MAX_TEXT);
+    const last = t.charCodeAt(t.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) t = t.slice(0, -1); // never cut a pair in half
+    t = t.trimEnd();
+  }
+  return t;
+}
+
+/**
+ * Brings an entry written under older, looser rules up to the current schema where that is
+ * possible without guessing (item text is cleaned); anything else is returned unchanged.
+ */
+export function repairValue(key: string, value: unknown): unknown {
+  if (key[0] === 'i' && isPlainObject(value) && typeof value.t === 'string' && Object.keys(value).length === 1 && !isValidText(value.t)) {
+    const t = cleanText(value.t);
+    return t ? { t } : value;
+  }
+  return value;
+}
+
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
@@ -61,10 +113,7 @@ export function isValidEntry(key: string, value: unknown): value is KvValue {
       if (!isPlainObject(value)) return false;
       const keys = Object.keys(value);
       if (keys.length !== 1) return false;
-      if (keys[0] === 't') {
-        const t = value.t;
-        return typeof t === 'string' && t.trim().length > 0 && t.length <= MAX_TEXT;
-      }
+      if (keys[0] === 't') return isValidText(value.t);
       if (keys[0] === 'k') return typeof value.k === 'string' && DEFAULT_KEY_RE.test(value.k);
       return false;
     }
@@ -77,8 +126,14 @@ export function isValidEntry(key: string, value: unknown): value is KvValue {
   }
 }
 
+/** Any stored timestamp: a positive safe integer (the device clock may be far off, so no upper bound). */
+export function isValidStamp(u: unknown): u is number {
+  return typeof u === 'number' && Number.isSafeInteger(u) && u >= 1;
+}
+
+/** What the server accepts: no further ahead of its own clock than MAX_FUTURE_SKEW_MS. */
 export function isValidTimestamp(u: unknown, now = Date.now()): u is number {
-  return typeof u === 'number' && Number.isSafeInteger(u) && u >= 1 && u <= now + MAX_FUTURE_SKEW_MS;
+  return isValidStamp(u) && u <= now + MAX_FUTURE_SKEW_MS;
 }
 
 /** Compares strings by Unicode code point, which matches SQLite's BINARY (UTF-8 byte) order. */

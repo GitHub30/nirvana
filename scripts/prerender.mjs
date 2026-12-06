@@ -57,12 +57,17 @@ async function walk(dir) {
 }
 
 const all = (await walk(dist)).map((f) => relative(dist, f).split('\\').join('/'));
-const precache = all
+/** what the service worker caches for offline use, with the SHA-256 it checks before serving a cached copy */
+const precache = {};
+for (const f of all
   .filter((f) => !/^(og|screenshots)\//.test(f))
   .filter((f) => !/(^|\/)(404\.html|sw\.js|sitemap\.xml|robots\.txt|llms(-full)?\.txt)$/.test(f))
   .filter((f) => !/\.(map|md)$/.test(f))
-  .map((f) => BASE + f.replace(/(^|\/)index\.html$/, '$1'))
-  .sort();
+  .sort()) {
+  precache[BASE + f.replace(/(^|\/)index\.html$/, '$1')] = createHash('sha256')
+    .update(await readFile(join(dist, f)))
+    .digest('base64');
+}
 
 const hash = createHash('sha256');
 for (const f of all.filter((x) => x !== 'sw.js').sort()) hash.update(f).update(await readFile(join(dist, f)));
@@ -78,4 +83,4 @@ await out(
 );
 
 await rm(ssrDir, { recursive: true, force: true });
-console.log(`prerendered ${ssr.langs.length} languages, precache ${precache.length} files, sw ${cacheVersion}`);
+console.log(`prerendered ${ssr.langs.length} languages, precache ${Object.keys(precache).length} files, sw ${cacheVersion}`);

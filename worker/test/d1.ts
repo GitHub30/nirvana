@@ -1,11 +1,15 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import type { D1Database, D1PreparedStatement, D1Result } from '../src/types';
 
-/** Minimal in-memory D1 stand-in on node:sqlite (same SQLite dialect as D1). */
+const MIGRATIONS = new URL('../migrations/', import.meta.url);
+
+/** Minimal in-memory D1 stand-in on node:sqlite (same SQLite dialect as D1), with every migration applied in order. */
 export function createTestD1(): D1Database & { raw: DatabaseSync } {
   const db = new DatabaseSync(':memory:');
-  db.exec(readFileSync(new URL('../migrations/0001_init.sql', import.meta.url), 'utf8'));
+  for (const file of readdirSync(MIGRATIONS).filter((f) => f.endsWith('.sql')).sort()) {
+    db.exec(readFileSync(new URL(file, MIGRATIONS), 'utf8'));
+  }
 
   const exec = (sql: string, params: unknown[]): Record<string, unknown>[] =>
     db

@@ -2,20 +2,29 @@ import { b64urlDecode, b64urlEncode, decodeJsonSegment, utf8 } from './b64';
 
 /**
  * Stateless session tokens: `v1.<base64url(JSON claims)>.<base64url(HMAC-SHA256)>`.
- * `gen` must match users.gen, so deleting the account (or bumping gen) revokes every token.
+ * `gen` must match users.gen, so deleting the account revokes every token, and a signed-out
+ * session's `sid` is listed in the revoked table until it would have expired.
  */
 
 export interface SessionClaims {
   sub: string;
   gen: number;
+  /** session id: stays the same when the token is renewed */
+  sid: string;
+  /** when the user signed in with Google (seconds) */
+  auth: number;
   /** issued at / expires (seconds) */
   iat: number;
   exp: number;
 }
 
 export const SESSION_TTL_S = 30 * 86_400;
-/** sync responses carry a fresh token once the current one is older than this */
+/** a session ends this long after signing in, however often it was renewed */
+export const SESSION_MAX_AGE_S = 90 * 86_400;
+/** sync responses carry a renewed token once the current one is older than this */
 export const SESSION_REFRESH_AFTER_S = 86_400;
+
+const SID_RE = /^[A-Za-z0-9_-]{22}$/;
 
 const keys = new Map<string, Promise<CryptoKey>>();
 
@@ -38,9 +47,17 @@ export async function signSession(claims: SessionClaims, secret: string): Promis
   return `v1.${payload}.${b64urlEncode(new Uint8Array(sig))}`;
 }
 
+/** A new session, right after signing in. */
 export function newClaims(sub: string, gen: number, nowMs = Date.now()): SessionClaims {
   const iat = Math.floor(nowMs / 1000);
-  return { sub, gen, iat, exp: iat + SESSION_TTL_S };
+  const sid = b64urlEncode(crypto.getRandomValues(new Uint8Array(16)));
+  return { sub, gen, sid, auth: iat, iat, exp: iat + SESSION_TTL_S };
+}
+
+/** The same session with a later expiry, never past SESSION_MAX_AGE_S after signing in. */
+export function renewClaims(c: SessionClaims, nowMs = Date.now()): SessionClaims {
+  const iat = Math.floor(nowMs / 1000);
+  return { sub: c.sub, gen: c.gen, sid: c.sid, auth: c.auth, iat, exp: Math.min(iat + SESSION_TTL_S, c.auth + SESSION_MAX_AGE_S) };
 }
 
 /** Returns the claims of a valid, unexpired token, or null. */
@@ -63,15 +80,21 @@ export async function verifySession(token: string, secret: string, nowMs = Date.
   } catch {
     return null;
   }
+  // tokens from before sessions had an id cannot be ended by signing out: they are not accepted
   if (
     !c ||
     typeof c.sub !== 'string' ||
     !Number.isSafeInteger(c.gen) ||
+    typeof c.sid !== 'string' ||
+    !SID_RE.test(c.sid) ||
+    !Number.isSafeInteger(c.auth) ||
     !Number.isSafeInteger(c.iat) ||
     !Number.isSafeInteger(c.exp) ||
+    c.auth! > c.iat! ||
+    c.exp! > c.auth! + SESSION_MAX_AGE_S ||
     c.exp! <= Math.floor(nowMs / 1000)
   ) {
     return null;
   }
-  return c as SessionClaims;
+  return { sub: c.sub, gen: c.gen!, sid: c.sid, auth: c.auth!, iat: c.iat!, exp: c.exp! };
 }

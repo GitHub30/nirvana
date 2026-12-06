@@ -1,0 +1,7 @@
+# Copy to .dev.vars for `npm run dev` (wrangler dev). Never commit .dev.vars.
+# The app in dev mode talks to this local API when started with VITE_API_BASE=http://localhost:8787
+ALLOWED_ORIGINS=http://localhost:5173,http://localhost:4173
+SESSION_SECRET=change-me-to-a-random-string-of-at-least-32-characters
+# A separate OAuth client for development (Authorized JavaScript origins: http://localhost:5173, http://localhost:4173),
+# so the production client only trusts the production origin. Start the app with VITE_GOOGLE_CLIENT_ID set to the same id.
+GOOGLE_CLIENT_ID=your-dev-client-id.apps.googleusercontent.com

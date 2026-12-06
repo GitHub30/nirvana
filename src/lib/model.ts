@@ -1,6 +1,6 @@
 import type { Dict } from '../i18n/types';
 import { addDays, diffDays } from './date';
-import { ID_RE, type KvValue, MAX_ITEMS, MAX_TEXT } from './kv';
+import { cleanText, ID_RE, type KvValue, MAX_ITEMS } from './kv';
 import type { Store } from './store';
 
 export interface Item {
@@ -45,10 +45,10 @@ function itemText(v: KvValue | undefined, dict: Dict): { text: string; def?: str
 export function buildModel(store: Store, dict: Dict): Model {
   const checked = new Map<string, Set<string>>();
   const totals = new Map<string, number>();
-  const extra: { id: string; u: number }[] = [];
+  const extra: { id: string }[] = [];
   const itemValues = new Map<string, KvValue>();
 
-  for (const [k, v, u] of store.entries()) {
+  for (const [k, v] of store.entries()) {
     const t = k[0];
     if (t === 'c') {
       if (v !== 1) continue;
@@ -62,7 +62,7 @@ export function buildModel(store: Store, dict: Dict): Model {
     } else if (t === 'i') {
       if (v !== null) {
         itemValues.set(k.slice(2), v);
-        extra.push({ id: k.slice(2), u });
+        extra.push({ id: k.slice(2) });
       }
     }
   }
@@ -79,8 +79,9 @@ export function buildModel(store: Store, dict: Dict): Model {
       items.push({ id, ...text });
     }
   }
-  // Items that exist but are missing from the order (e.g. added on another device) go last.
-  extra.sort((a, b) => a.u - b.u || (a.id < b.id ? -1 : 1));
+  // Items missing from the order go last, oldest first: new items are not written into `o`
+  // (so adding never undoes a reorder made on another device), and ids start with their creation time.
+  extra.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   for (const { id } of extra) {
     if (seen.has(id)) continue;
     const text = itemText(itemValues.get(id), dict);
@@ -182,39 +183,42 @@ export function itemStats(model: Model, today: string, n = 30): { basis: number;
 
 // ---------------------------------------------------------------- mutations
 
-/** 10 random base-32 characters (50 bits), within ID_RE. */
-export function newId(): string {
-  const bytes = new Uint8Array(10);
+/**
+ * Item ids: creation time (ms, 9 base-32 digits, so ids sort by age) + 6 random base-32 digits.
+ * 15 characters of [0-9a-v], within ID_RE.
+ */
+export function newId(now = Date.now()): string {
+  const bytes = new Uint8Array(6);
   crypto.getRandomValues(bytes);
-  let s = '';
+  let s = Math.max(0, Math.floor(now)).toString(32).padStart(9, '0').slice(-9);
   for (const b of bytes) s += (b & 31).toString(32);
   return s;
 }
 
 export function normalizeText(text: string): string {
-  return text.replace(/\s+/g, ' ').trim().slice(0, MAX_TEXT);
+  return cleanText(text);
 }
 
 function touchTodayTotal(model: Model, today: string, count: number): [string, KvValue][] {
   return model.totals.has(today) || model.checked.has(today) ? [[`n:${today}`, count]] : [];
 }
 
-export function toggleCheck(store: Store, model: Model, date: string, id: string, checked: boolean): void {
-  store.setMany([
-    [`c:${date}:${id}`, checked ? 1 : 0],
-    [`n:${date}`, model.items.length],
-  ]);
+/**
+ * Checks or unchecks an item on a day. `n:<date>` (that day's number of items) follows the list
+ * today, but a past day keeps the total it recorded; it is only filled in when the day has none.
+ */
+export function toggleCheck(store: Store, model: Model, date: string, id: string, checked: boolean, today: string): void {
+  const pairs: [string, KvValue][] = [[`c:${date}:${id}`, checked ? 1 : 0]];
+  if (date === today || !model.totals.has(date)) pairs.push([`n:${date}`, model.items.length]);
+  store.setMany(pairs);
 }
 
 export function addItem(store: Store, model: Model, text: string, today: string): string | null {
   const t = normalizeText(text);
   if (!t || model.items.length >= MAX_ITEMS) return null;
-  const id = newId();
-  store.setMany([
-    [`i:${id}`, { t }],
-    ['o', [...model.items.map((i) => i.id), id]],
-    ...touchTodayTotal(model, today, model.items.length + 1),
-  ]);
+  const id = newId(store.now());
+  // not written into `o`: the new item shows up last on its own (see buildModel)
+  store.setMany([[`i:${id}`, { t }], ...touchTodayTotal(model, today, model.items.length + 1)]);
   return id;
 }
 
@@ -231,19 +235,26 @@ export interface DeletedItem {
   id: string;
   value: KvValue;
   order: string[];
+  /** the day of the deletion, and whether the item was checked that day */
+  day: string;
+  checked: boolean;
 }
 
-/** Deletes an item; returns what is needed to undo. */
+/**
+ * Deletes an item (a tombstone; `o` is left alone, so a reorder made elsewhere is not undone).
+ * Today's check of the item is cleared too: today's total no longer counts it, and neither may
+ * today's done count, also after midnight. Returns what is needed to undo.
+ */
 export function deleteItem(store: Store, model: Model, id: string, today: string): DeletedItem | null {
   const prev = store.get(`i:${id}`);
   if (prev === undefined || prev === null) return null;
-  const order = model.items.map((i) => i.id);
+  const checked = model.checked.get(today)?.has(id) ?? false;
   store.setMany([
     [`i:${id}`, null],
-    ['o', order.filter((x) => x !== id)],
+    ...(checked ? ([[`c:${today}:${id}`, 0]] as [string, KvValue][]) : []),
     ...touchTodayTotal(model, today, model.items.length - 1),
   ]);
-  return { id, value: prev, order };
+  return { id, value: prev, order: model.items.map((i) => i.id), day: today, checked };
 }
 
 export function undoDelete(store: Store, model: Model, undo: DeletedItem, today: string): void {
@@ -254,6 +265,7 @@ export function undoDelete(store: Store, model: Model, undo: DeletedItem, today:
   store.setMany([
     [`i:${undo.id}`, undo.value],
     ['o', order],
+    ...(undo.checked && undo.day === today ? ([[`c:${today}:${undo.id}`, 1]] as [string, KvValue][]) : []),
     ...touchTodayTotal(model, today, model.items.length + 1),
   ]);
 }
