@@ -4,7 +4,13 @@ import { expect, type Page, test } from '@playwright/test';
  * WebMCP against Chromium's real implementation (behind a flag until it ships):
  * the page registers its tools, and an "agent" calls them through document.modelContext.
  */
-test.use({ launchOptions: { args: ['--enable-features=WebMCP'] } });
+test.use({
+  launchOptions: {
+    args: ['--enable-features=WebMCP'],
+    // WEBMCP_CHROME=/path/to/chrome runs this file against another Chromium build
+    ...(process.env.WEBMCP_CHROME ? { executablePath: process.env.WEBMCP_CHROME } : {}),
+  },
+});
 
 const NOOP_GSI = 'window.google={accounts:{id:{initialize(){},prompt(){},renderButton(){},disableAutoSelect(){},cancel(){}}}};';
 
@@ -18,17 +24,17 @@ interface ToolInfo {
   schemaType?: string;
 }
 
+// Chromium's testing API changed shape between releases: up to M153 a tool's inputSchema and the
+// input handed to executeTool are JSON strings, later releases use objects. Both are handled here.
+
 function registered(page: Page): Promise<ToolInfo[]> {
   return page.evaluate(async () => {
     const mc = (document as unknown as { modelContext?: { getTools(): Promise<Record<string, any>[]> } }).modelContext;
     if (!mc) return [];
-    return (await mc.getTools()).map((t) => ({
-      name: t.name,
-      title: t.title,
-      readOnly: t.annotations?.readOnlyHint,
-      consequential: t.annotations?.consequentialHint,
-      schemaType: t.inputSchema?.type,
-    }));
+    return (await mc.getTools()).map((t) => {
+      const schema = typeof t.inputSchema === 'string' ? JSON.parse(t.inputSchema) : t.inputSchema;
+      return { name: t.name, title: t.title, readOnly: t.annotations?.readOnlyHint, consequential: t.annotations?.consequentialHint, schemaType: schema?.type };
+    });
   });
 }
 
@@ -36,10 +42,11 @@ function registered(page: Page): Promise<ToolInfo[]> {
 async function run(page: Page, name: string, input: Record<string, unknown> = {}): Promise<Record<string, any>> {
   return page.evaluate(
     async ([name, input]) => {
-      const mc = (document as unknown as { modelContext: { getTools(): Promise<{ name: string }[]>; executeTool(t: unknown, i: unknown): Promise<string> } }).modelContext;
+      const mc = (document as unknown as { modelContext: { getTools(): Promise<{ name: string; inputSchema?: unknown }[]>; executeTool(t: unknown, i: unknown): Promise<string> } })
+        .modelContext;
       const tool = (await mc.getTools()).find((t) => t.name === name);
       if (!tool) throw new Error(`tool ${name} is not registered`);
-      return JSON.parse(await mc.executeTool(tool, input));
+      return JSON.parse(await mc.executeTool(tool, typeof tool.inputSchema === 'string' ? JSON.stringify(input) : input));
     },
     [name, input] as const,
   );
@@ -56,8 +63,9 @@ test('AI agents read and update the checklist through WebMCP tools', async ({ pa
   await page.goto('/nirvana/');
   await expect.poll(async () => (await registered(page)).map((t) => t.name).sort()).toEqual(TOOLS);
   const info = new Map((await registered(page)).map((t) => [t.name, t]));
-  expect(info.get('get_checklist')).toMatchObject({ title: 'Read the checklist', readOnly: true, consequential: false, schemaType: 'object' });
-  expect(info.get('delete_item')).toMatchObject({ readOnly: false, consequential: true });
+  expect(info.get('get_checklist')).toMatchObject({ title: 'Read the checklist', readOnly: true, schemaType: 'object' });
+  expect(info.get('delete_item')?.readOnly).toBeFalsy();
+  expect([true, undefined]).toContain(info.get('delete_item')?.consequential); // not reported by older releases
 
   // check an item by its title: the UI follows
   expect(await run(page, 'set_item_checked', { item: '正見', checked: true })).toMatchObject({ ok: true, done: 1, total: 22, item: { id: 'd01' } });
