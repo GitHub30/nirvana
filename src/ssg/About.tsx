@@ -21,7 +21,7 @@ export function About({ lang, year }: { lang: Lang; year: number }) {
           {c.path.terms.map((t) => (
             <div class="path-term">
               <dt>
-                {t.name}
+                {t.name}{' '}
                 <small lang={lang === 'en' || lang === 'vi' ? 'pi' : lang === 'zh' ? 'zh-Latn' : undefined}>{t.reading}</small>
               </dt>
               <dd>{t.desc}</dd>
@@ -52,16 +52,19 @@ export function About({ lang, year }: { lang: Lang; year: number }) {
       <footer class="site-footer">
         <span>
           © {year} {dict.appName}
-        </span>
-        <a href="#privacy">{dict.privacy}</a>
+        </span>{' '}
+        <a href="#privacy">{dict.privacy}</a>{' '}
         <a href={REPO_URL} rel="noopener">
           {dict.sourceCode}
-        </a>
+        </a>{' '}
         <nav aria-label={c.otherLanguages} class="footer-langs">
-          {LANGS.filter((l) => l.code !== lang).map((l) => (
-            <a href={langPath(l.code)} hreflang={l.tag} lang={l.tag}>
-              {l.native}
-            </a>
+          {LANGS.filter((l) => l.code !== lang).map((l, i) => (
+            <>
+              {i > 0 && ' '}
+              <a href={langPath(l.code)} hreflang={l.tag} lang={l.tag}>
+                {l.native}
+              </a>
+            </>
           ))}
         </nav>
       </footer>

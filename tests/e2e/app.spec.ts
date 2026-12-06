@@ -59,7 +59,8 @@ test('first visit: 22 default items, checks persist across reloads', async ({ pa
 test('edit mode: add, rename, reorder, delete and undo', async ({ page }) => {
   await page.goto('/nirvana/');
   await page.getByRole('button', { name: '編集', exact: true }).click();
-  await expect(page.getByRole('button', { name: '完了' })).toHaveAttribute('aria-pressed', 'true');
+  // the label says what the button does next (編集 ↔ 完了), so it has no pressed state on top of that
+  await expect(page.getByRole('button', { name: '完了', exact: true })).not.toHaveAttribute('aria-pressed');
 
   const input = page.getByRole('textbox', { name: '項目を追加' });
   await input.fill('早起きする');
@@ -161,7 +162,8 @@ test('Google script is only loaded after the first interaction', async ({ page }
   await page.waitForTimeout(1500);
   expect(gsi).toEqual([]);
   await tick(page, 0);
-  await expect.poll(() => page.evaluate(() => (window as unknown as { __prompted?: number }).__prompted)).toBe(1);
+  // offered once the visitor pauses (3 s after the last input)
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __prompted?: number }).__prompted), { timeout: 10_000 }).toBe(1);
   expect(gsi[0]).toMatch(/^https:\/\/accounts\.google\.com\/gsi\/client\?hl=ja$/);
 });
 
@@ -185,10 +187,14 @@ test.describe('accessibility (axe)', () => {
     await axe(page);
   });
 
-  test('other languages', async ({ page }) => {
+  test('other languages, also in edit mode', async ({ page }) => {
     for (const path of ['/nirvana/en/', '/nirvana/zh/', '/nirvana/ko/', '/nirvana/vi/']) {
       await page.goto(path);
       await expect(page.getByRole('checkbox').first()).toBeVisible();
+      await axe(page);
+      // languages that put spaces between words catch names that run words together
+      await page.locator('.section-head .chip').click();
+      await expect(page.locator('.item-edit').first()).toBeVisible();
       await axe(page);
     }
   });

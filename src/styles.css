@@ -8,7 +8,7 @@
   --text: #211d18;
   --muted: #62584d;
   --border: #e3dbce;
-  --border-strong: #b9ab98;
+  --border-strong: #8a7b68;
   --accent: #9c4a0b;
   --accent-strong: #833d08;
   --on-accent: #ffffff;
@@ -25,6 +25,7 @@
   --lv4: #d8822f;
   --lv5: #9c4a0b;
   --lv-text-strong: #ffffff;
+  --lv4-text: var(--text);
   --shadow-sm: 0 1px 2px rgb(60 40 20 / 0.06);
   --shadow: 0 1px 2px rgb(60 40 20 / 0.05), 0 6px 20px rgb(60 40 20 / 0.06);
   --shadow-lg: 0 10px 40px rgb(40 25 10 / 0.18);
@@ -66,7 +67,7 @@
   --text: #f3eee7;
   --muted: #b5aa9b;
   --border: #342f29;
-  --border-strong: #6f6457;
+  --border-strong: #7d7163;
   --accent: #f3a55c;
   --accent-strong: #ffbd7d;
   --on-accent: #1f1306;
@@ -83,6 +84,7 @@
   --lv4: #c77a36;
   --lv5: #f3a55c;
   --lv-text-strong: #1f1306;
+  --lv4-text: var(--lv-text-strong);
   --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3);
   --shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 6px 20px rgb(0 0 0 / 0.25);
   --shadow-lg: 0 10px 40px rgb(0 0 0 / 0.55);
@@ -98,7 +100,7 @@
     --text: #f3eee7;
     --muted: #b5aa9b;
     --border: #342f29;
-    --border-strong: #6f6457;
+    --border-strong: #7d7163;
     --accent: #f3a55c;
     --accent-strong: #ffbd7d;
     --on-accent: #1f1306;
@@ -115,6 +117,7 @@
     --lv4: #c77a36;
     --lv5: #f3a55c;
     --lv-text-strong: #1f1306;
+    --lv4-text: var(--lv-text-strong);
     --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3);
     --shadow: 0 1px 2px rgb(0 0 0 / 0.3), 0 6px 20px rgb(0 0 0 / 0.25);
     --shadow-lg: 0 10px 40px rgb(0 0 0 / 0.55);
@@ -147,6 +150,15 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   overflow-wrap: anywhere;
+}
+
+/* Korean breaks lines between words, not between syllables; parts in other languages keep their rules */
+:lang(ko) {
+  word-break: keep-all;
+}
+
+[lang]:not(:lang(ko)) {
+  word-break: normal;
 }
 
 h1,
@@ -218,8 +230,9 @@ svg {
 .skip-link {
   position: absolute;
   left: 12px;
-  top: -100px;
+  top: calc(12px + var(--safe-top));
   z-index: 100;
+  max-width: calc(100% - 24px);
   padding: 10px 16px;
   border-radius: var(--radius-sm);
   background: var(--surface);
@@ -227,8 +240,14 @@ svg {
   box-shadow: var(--shadow-lg);
 }
 
-.skip-link:focus {
-  top: calc(12px + var(--safe-top));
+/* visually hidden until focused, however tall large text makes it */
+.skip-link:not(:focus) {
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 /* returning visitors: hide the prerendered (default) list until the app renders their data */
@@ -260,6 +279,20 @@ svg {
   outline: none;
 }
 
+/* Focus never ends up under the sticky top bar (WCAG 2.4.11): focus scrolling inside <main>, and the
+   skip link's jump to it, leave the bar's height (--topbar-h, measured by Header.tsx) plus room for the
+   focus ring above the target. Set on the content, not as html { scroll-padding-top }: that would also
+   scroll the page whenever a control in the (sticky) bar itself got focus. */
+.main,
+.main * {
+  scroll-margin-top: calc(var(--topbar-h, calc(61px + var(--safe-top))) + 12px);
+}
+
+/* a checkbox's focus ring is drawn on its box, which reaches further down than the 1px input */
+.check-input {
+  scroll-margin-bottom: 40px;
+}
+
 .panel {
   display: flex;
   flex-direction: column;
@@ -273,15 +306,15 @@ svg {
   z-index: 20;
   padding-top: var(--safe-top);
   background: color-mix(in srgb, var(--bg) 94%, transparent);
-  backdrop-filter: saturate(1.4) blur(14px);
   -webkit-backdrop-filter: saturate(1.4) blur(14px);
+  backdrop-filter: saturate(1.4) blur(14px);
   border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
 }
 
 .topbar-inner {
   max-width: 640px;
   margin: 0 auto;
-  height: 60px;
+  min-height: 60px;
   padding: 0 calc(12px + var(--safe-right)) 0 calc(16px + var(--safe-left));
   display: flex;
   align-items: center;
@@ -504,7 +537,7 @@ svg {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  height: 40px;
+  min-height: 40px;
   border-radius: 999px;
   font-size: 0.9375rem;
   font-weight: 600;
@@ -538,13 +571,15 @@ svg {
   text-align: center;
 }
 
-/* fixed-height row: "today" label or the back-to-today chip (no layout shift between the two) */
+/* "today" label or the back-to-today chip: the same height either way (no layout shift between the
+   two), and they wrap onto two rows rather than overlap the date when text is large */
 .date-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  height: 26px;
+  gap: 4px 8px;
+  min-height: 26px;
 }
 
 .date-rel {
@@ -555,16 +590,15 @@ svg {
   letter-spacing: 0.04em;
 }
 
-/* full-width box: filling in the date after hydration never moves anything (CLS 0) */
+/* full-width box with one line reserved: filling in the date after hydration never moves anything
+   (CLS 0); a date that does not fit (narrow screen, large text) wraps instead of losing its end */
 .date-full {
   align-self: stretch;
   font-size: 1.25rem;
   line-height: 1.75rem;
-  height: 1.75rem;
+  min-height: 1.75rem;
   font-weight: 700;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  text-wrap: balance;
 }
 
 .chip.chip-sm {
@@ -966,6 +1000,34 @@ svg {
   background: var(--surface-2);
 }
 
+/* single-pointer alternative to dragging (WCAG 2.5.7): one 40px column, two ≥24px targets */
+.move-btns {
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
+  flex: none;
+}
+
+.move-btn {
+  display: grid;
+  place-items: center;
+  flex: 1;
+  width: 40px;
+  min-height: 24px;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+}
+
+.move-btn:hover:not([aria-disabled='true']) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.move-btn[aria-disabled='true'] {
+  opacity: 0.35;
+  cursor: default;
+}
+
 .edit-field {
   flex: 1;
   min-width: 0;
@@ -1162,8 +1224,52 @@ textarea.input {
   background: var(--lv5);
 }
 
-.cal-day.lv4,
+.cal-day.lv4 {
+  color: var(--lv4-text);
+}
+
 .cal-day.lv5 {
+  color: var(--lv-text-strong);
+}
+
+/* not by colour alone (WCAG 1.4.1): a bar under the day number, as long as the level is high.
+   A border, not a background, so it also shows in forced-colors mode. */
+.cal-day,
+.legend-swatch {
+  position: relative;
+}
+
+.lv2 {
+  --lv-fill: 0.25;
+}
+
+.lv3 {
+  --lv-fill: 0.5;
+}
+
+.lv4 {
+  --lv-fill: 0.75;
+}
+
+.lv5 {
+  --lv-fill: 1;
+}
+
+.cal-day:is(.lv2, .lv3, .lv4, .lv5)::after,
+.legend-swatch:is(.lv2, .lv3, .lv4, .lv5)::after {
+  content: '';
+  position: absolute;
+  left: 25%;
+  bottom: 14%;
+  width: calc(50% * var(--lv-fill));
+  border-top: 2px solid currentColor;
+}
+
+.legend-swatch.lv4 {
+  color: var(--lv4-text);
+}
+
+.legend-swatch.lv5 {
   color: var(--lv-text-strong);
 }
 
@@ -1274,6 +1380,13 @@ textarea.input {
 .sheet-head h2 {
   font-size: 1.125rem;
   font-weight: 700;
+}
+
+/* focus scrolling inside the sheet stays clear of its sticky head (--sheet-head-h: SettingsSheet.tsx) */
+.sheet-section,
+.sheet-section *,
+.version {
+  scroll-margin-top: calc(var(--sheet-head-h, 68px) + 12px);
 }
 
 .sheet-section {
@@ -1398,6 +1511,11 @@ textarea.input {
 }
 
 /* ============================================================ toasts */
+/* focus scrolling keeps the focused control above the toast stack (--toasts-h is set by Toasts.tsx) */
+html {
+  scroll-padding-bottom: calc(var(--toasts-h, 0px) + 24px + var(--safe-bottom));
+}
+
 .toasts {
   position: fixed;
   left: 50%;
@@ -1535,7 +1653,7 @@ textarea.input {
 .path-term dt small {
   font-weight: 500;
   color: var(--muted);
-  margin-left: 6px;
+  margin-left: 2px;
 }
 
 .path-term dd {
@@ -1561,6 +1679,13 @@ textarea.input {
   color: var(--muted);
   display: inline-block;
   padding: 4px 0;
+}
+
+.footer-langs {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 16px;
 }
 
 /* installed app (full screen / standalone): app only */
@@ -1682,5 +1807,56 @@ textarea.input {
   .add-trigger,
   .section-head .chip {
     display: none;
+  }
+}
+
+/* ============================================================ forced colors (Windows contrast themes) */
+/* The user's palette replaces backgrounds and drops shadows: what only those showed gets a system colour
+   or a border. These rules come last, so they win over the equally specific rules above. */
+@media (forced-colors: active) {
+  /* the selected tab, theme and language: the system's selection colours. They opt out of forced
+     colours (else a Canvas backplate hides the label), so their focus ring is given a system colour too. */
+  .tab[aria-selected='true'],
+  .seg.on,
+  .lang-list a[aria-current='true'] {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+    box-shadow: none;
+  }
+
+  .tab:focus-visible,
+  .lang-list a:focus-visible,
+  .seg:has(input:focus-visible) {
+    outline-color: CanvasText;
+  }
+
+  /* calendar: the level bar (above) stays, in the text colour; today is framed (its ring was a shadow);
+     a past day with nothing recorded is dashed, unlike a recorded day with nothing ticked */
+  .cal-day:is(.lv2, .lv3, .lv4, .lv5)::after,
+  .legend-swatch:is(.lv2, .lv3, .lv4, .lv5)::after {
+    border-top-width: 3px;
+  }
+
+  .cal-day.is-today {
+    border-width: 3px;
+    box-shadow: none;
+  }
+
+  .cal-day.lv0:not(:disabled) {
+    border-style: dashed;
+  }
+
+  .legend-swatch {
+    border: 1px solid CanvasText;
+  }
+
+  /* item statistics: the filled part of each bar */
+  .bar-track {
+    outline: 1px solid CanvasText;
+  }
+
+  .bar-fill {
+    background: CanvasText;
   }
 }

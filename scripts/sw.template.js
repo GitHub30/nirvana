@@ -54,6 +54,13 @@ self.addEventListener('fetch', (event) => {
   // anything else is left to the browser
 });
 
+// A page this worker has just taken over asks whether it runs this build (whether its entry script is
+// one of the files this worker was built with); only a page that does not is offered a reload.
+self.addEventListener('message', (event) => {
+  const { data, ports } = event;
+  if (data && data.type === 'built?' && typeof data.path === 'string' && ports[0]) ports[0].postMessage(built(data.path));
+});
+
 function timeout(ms) {
   return new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms));
 }

@@ -24,6 +24,12 @@ export const manifestPath = (lang: Lang) => `${BASE}manifest-${lang}.webmanifest
 /**
  * Runs before first paint: honours a saved language (root page / PWA launch),
  * applies the saved theme and hides prerendered defaults for returning visitors.
+ * A language page opened from a link on another page of this site (footer, 404 page) was chosen
+ * explicitly: it replaces the saved language, as the language menu does, instead of being sent back
+ * to it. Reloads and back/forward never change the saved language.
+ * Both rules apply only to a page shown at its own address: offline, the service worker can show the
+ * start page in place of a language page whose copy is missing, and that must neither replace the
+ * saved language nor "redirect" to the address it is already at (which reloaded it endlessly).
  */
 export function bootScript(): string {
   const paths = Object.fromEntries(LANGS.map((l) => [l.code, langPath(l.code)]));
@@ -31,7 +37,10 @@ export function bootScript(): string {
     `(function(){var d=document.documentElement,s=null;try{s=window.localStorage}catch(e){}` +
     `function g(k){try{return s&&s.getItem(k)}catch(e){return null}}` +
     `var P=${JSON.stringify(paths)},p=g("nirvana:lang"),c=d.getAttribute("data-lang"),q=location.search;` +
-    `if(p&&p!==c&&P[p]&&(c==="ja"||/[?&]source=pwa/.test(q))){location.replace(P[p]+q+location.hash);return}` +
+    `var n=performance.getEntriesByType&&performance.getEntriesByType("navigation")[0];` +
+    `if(p&&p!==c&&P[c]===location.pathname&&(!n||n.type==="navigate")&&document.referrer.indexOf(location.origin+${JSON.stringify(BASE)})===0)` +
+    `{try{s.setItem("nirvana:lang",c)}catch(e){}p=c}` +
+    `if(p&&p!==c&&P[p]&&P[p]!==location.pathname&&(c==="ja"||/[?&]source=pwa/.test(q))){location.replace(P[p]+q+location.hash);return}` +
     `var t=g("nirvana:theme"),C=${JSON.stringify(THEME_COLORS)};` +
     `if(t==="light"||t==="dark"){d.setAttribute("data-theme",t);` +
     `document.querySelectorAll('meta[name="theme-color"]').forEach(function(m){m.content=C[t]})}` +
@@ -117,7 +126,17 @@ function jsonLd(lang: Lang, assets: BuildAssets): string {
       softwareVersion: assets.version,
       dateModified: assets.buildDate,
       author: { '@type': 'Person', name: 'GitHub30', url: 'https://github.com/GitHub30' },
+      // No aggregateRating/review: there are no real user ratings, so (as Google requires one of them)
+      // this is deliberately not eligible for the software-app rich result.
+    },
+    {
+      // the source code (codeRepository belongs to SoftwareSourceCode, not to WebApplication)
+      '@type': 'SoftwareSourceCode',
+      '@id': REPO_URL,
       codeRepository: REPO_URL,
+      programmingLanguage: 'TypeScript',
+      runtimePlatform: 'Web browser',
+      targetProduct: { '@id': `${url}#app` },
     },
     {
       '@type': 'DefinedTermSet',
@@ -251,6 +270,8 @@ export function renderManifest(lang: Lang): string {
       orientation: 'any',
       background_color: THEME_COLORS.light,
       theme_color: THEME_COLORS.light,
+      // dark splash and title bar where the browser supports per-scheme colours (others ignore it)
+      color_scheme_dark: { background_color: THEME_COLORS.dark, theme_color: THEME_COLORS.dark },
       categories: ['lifestyle', 'health', 'productivity'],
       prefer_related_applications: false,
       icons: [

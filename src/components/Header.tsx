@@ -4,6 +4,7 @@ import { flagSrc, type Lang, langMeta, LANGS, langPath } from '../i18n/langs';
 import type { Dict } from '../i18n/types';
 import type { User } from '../lib/auth';
 import { PREF_LANG } from '../lib/config';
+import { useHeightVar } from '../lib/hooks';
 import { writePref } from '../lib/storage';
 import type { ThemePref } from '../lib/theme';
 import { IconAuto, IconChevronDown, IconMoon, IconSun, IconUser, Lotus } from './icons';
@@ -19,13 +20,15 @@ interface HeaderProps {
 
 export function Header({ lang, dict, theme, user, onCycleTheme, onOpenSettings }: HeaderProps) {
   const themeName = theme === 'system' ? dict.themeSystem : theme === 'light' ? dict.themeLight : dict.themeDark;
+  const bar = useRef<HTMLElement>(null);
+  useHeightVar(bar, '--topbar-h'); // focus scrolling keeps clear of this sticky bar (styles.css .main *)
   return (
-    <header class="topbar">
+    <header class="topbar" ref={bar}>
       <div class="topbar-inner">
         <h1 class="brand">
           <Lotus size={34} class="brand-mark" />
           <span class="brand-text">
-            <span class="brand-name">{dict.appName}</span>
+            <span class="brand-name">{dict.appName}</span>{' '}
             <span class="brand-tag">{dict.tagline}</span>
           </span>
         </h1>

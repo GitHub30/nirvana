@@ -27,9 +27,21 @@ if (root) {
 }
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
-  const hadController = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (hadController) window.dispatchEvent(new Event('nirvana:update'));
+  const sw = navigator.serviceWorker;
+  // This page's entry script: its file name carries a hash of its content, so it names the build.
+  const running = new URL(import.meta.url).pathname;
+  // A new worker took over (after a deploy, or on the first visit). Pages come from the network first,
+  // so this page usually runs that worker's build already: a reload is offered only when the worker
+  // says its build does not have this script, i.e. this page (an older tab, or an offline copy) is behind.
+  sw.addEventListener('controllerchange', () => {
+    const worker = sw.controller;
+    if (!worker) return;
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = (e) => {
+      port1.close();
+      if (e.data === false) window.dispatchEvent(new Event('nirvana:update'));
+    };
+    worker.postMessage({ type: 'built?', path: running }, [port2]);
   });
   const register = () => {
     navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`, { scope: import.meta.env.BASE_URL }).catch(() => {});

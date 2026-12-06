@@ -1,11 +1,12 @@
+import { Fragment } from 'preact';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { Checklist, DateNav, ProgressCard } from './components/CheckView';
+import { Checklist, DateNav, dateText, ProgressCard } from './components/CheckView';
 import { Header } from './components/Header';
 import { HistoryView } from './components/HistoryView';
 import { IconList, IconTrend } from './components/icons';
 import { type GsiState, SettingsSheet } from './components/SettingsSheet';
 import { Toasts } from './components/Toasts';
-import { DICTS, fmt } from './i18n';
+import { DICTS, fmt, fmtCount } from './i18n';
 import { type Lang, langMeta, LANGS, langPath } from './i18n/langs';
 import {
   ApiError,
@@ -48,6 +49,9 @@ import { registerAgentTools } from './lib/webmcp';
 
 type View = 'check' | 'history';
 
+/** One Tap is offered after the visitor has paused for this long (ms) */
+const ONE_TAP_PAUSE_MS = 3000;
+
 interface BeforeInstallPromptEvent extends Event {
   prompt(): Promise<void>;
   userChoice: Promise<{ outcome: string }>;
@@ -86,11 +90,13 @@ export function App({ lang, store, ssr = false }: AppProps) {
   const [gsi, setGsi] = useState<GsiState>('idle');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [installEvent, setInstallEvent] = useState<BeforeInstallPromptEvent | null>(null);
-  const { toasts, show, dismiss } = useToasts();
+  const { toasts, show, dismiss, hold } = useToasts();
   const { message: announcement, announce } = useAnnouncer();
 
   const sessionRef = useRef(session);
   sessionRef.current = session;
+  const sheetOpenRef = useRef(sheetOpen);
+  sheetOpenRef.current = sheetOpen;
 
   // ---------------------------------------------------------------- sync
   const signOutLocal = useCallback(
@@ -280,7 +286,8 @@ export function App({ lang, store, ssr = false }: AppProps) {
         const id = await loadGsi(meta.gsi);
         initGsi(id, (c) => void credentialRef.current(c), !wasSignedOut());
         setGsi('ready');
-        if (prompt && !sessionRef.current) id.prompt();
+        // not over the settings sheet, which shows Google's own button
+        if (prompt && !sessionRef.current && !sheetOpenRef.current) id.prompt();
       } catch {
         setGsi('error');
       }
@@ -288,16 +295,25 @@ export function App({ lang, store, ssr = false }: AppProps) {
     [meta.gsi],
   );
 
-  // One Tap: load Google's script only after the first interaction (keeps the first paint fast and quiet).
+  // One Tap: Google's script is loaded only once the visitor has used the page (keeps the first paint fast
+  // and quiet), and the prompt waits for a pause in their input instead of popping up mid-tap.
   useEffect(() => {
     if (ssr || session || wasSignedOut()) return;
     const events = ['pointerdown', 'keydown', 'touchstart'] as const;
-    const go = () => {
-      events.forEach((ev) => window.removeEventListener(ev, go, true));
-      setTimeout(() => void ensureGsi(true), 600);
+    let pause: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {
+      clearTimeout(pause);
+      events.forEach((ev) => window.removeEventListener(ev, onInput, true));
     };
-    events.forEach((ev) => window.addEventListener(ev, go, { capture: true, passive: true }));
-    return () => events.forEach((ev) => window.removeEventListener(ev, go, true));
+    const onInput = () => {
+      clearTimeout(pause);
+      pause = setTimeout(() => {
+        stop();
+        void ensureGsi(true);
+      }, ONE_TAP_PAUSE_MS);
+    };
+    events.forEach((ev) => window.addEventListener(ev, onInput, { capture: true, passive: true }));
+    return stop;
   }, [ssr, session, ensureGsi]);
 
   useEffect(() => {
@@ -331,8 +347,11 @@ export function App({ lang, store, ssr = false }: AppProps) {
     if (!match || match.code === lang) return;
     const target = DICTS[match.code];
     const t = setTimeout(() => {
+      // written in the suggested language, and marked as such (WCAG 3.1.2)
       show(target.suggestLang, {
         duration: 12_000,
+        lang: match.tag,
+        dismissLabel: target.dismiss,
         action: {
           label: target.switchLang,
           run: () => {
@@ -363,6 +382,17 @@ export function App({ lang, store, ssr = false }: AppProps) {
     if (on && after && after.total > 0 && after.done >= after.total && done < total) show(dict.allDone);
   };
 
+  // A box ticked on the prerendered page before the app took over is ticked only in the DOM (hydration
+  // does not reconcile `checked`): it would look saved, and lose its tick at the next render. Record such
+  // ticks once, now that the store is subscribed to (that effect is declared above).
+  useEffect(() => {
+    if (ssr || !viewDate || !today) return;
+    for (const el of document.querySelectorAll<HTMLInputElement>('#panel-check .check-input:checked')) {
+      const id = el.closest<HTMLElement>('li[data-id]')?.dataset.id;
+      if (id && !checked.has(id) && model.items.some((i) => i.id === id)) toggleCheck(store, model, viewDate, id, true, today);
+    }
+  }, []);
+
   const onAdd = (text: string) => {
     if (!today) return false;
     const id = addItem(store, model, text, today);
@@ -372,7 +402,21 @@ export function App({ lang, store, ssr = false }: AppProps) {
   const offerUndo = useCallback(
     (item: Item, undo: DeletedItem) => {
       show(fmt(dict.deleted, { text: item.text.slice(0, 40) }), {
-        action: { label: dict.undo, run: () => undoDelete(store, buildModel(store, dict), undo, todayKey()) },
+        action: {
+          label: dict.undo,
+          run: () => {
+            const fromToast = !!document.activeElement?.closest('.toasts');
+            undoDelete(store, buildModel(store, dict), undo, todayKey());
+            // the toast and its focused button go away: continue on the restored item (or <main> in the history view)
+            if (fromToast)
+              requestAnimationFrame(() =>
+                (
+                  document.querySelector<HTMLElement>(`#panel-check:not([hidden]) [data-id="${undo.id}"] :is(.item-edit, .check-input)`) ??
+                  document.getElementById('main')
+                )?.focus(),
+              );
+          },
+        },
       });
     },
     [store, dict, show],
@@ -447,7 +491,7 @@ export function App({ lang, store, ssr = false }: AppProps) {
       const data = JSON.parse(await file.text()) as { app?: unknown; entries?: unknown };
       if (data?.app !== 'nirvana' || !Array.isArray(data.entries)) throw new Error('format');
       const n = store.applyRemote(data.entries as Change[], { markDirty: true });
-      show(fmt(dict.importDone, { n }));
+      show(fmtCount(meta.locale, dict.importDone, n));
     } catch {
       show(dict.importFailed);
     }
@@ -485,6 +529,13 @@ export function App({ lang, store, ssr = false }: AppProps) {
     }
   };
 
+  /** a day chosen with the date nav: the heading is not a live region, so the new day is announced */
+  const navigateDate = (d: string) => {
+    setDate(d);
+    const t = dateText(dict, meta.locale, d, today);
+    announce([t.rel, t.full].filter(Boolean).join(', '));
+  };
+
   const pickDate = (d: string) => {
     setDate(d);
     setView('check');
@@ -513,27 +564,30 @@ export function App({ lang, store, ssr = false }: AppProps) {
       />
       <main id="main" class="main" tabIndex={-1}>
         <div class="tabs" role="tablist" aria-label={dict.views}>
-          {(['check', 'history'] as const).map((v) => (
-            <button
-              key={v}
-              type="button"
-              role="tab"
-              id={`tab-${v}`}
-              class="tab"
-              aria-selected={view === v}
-              aria-controls={`panel-${v}`}
-              tabIndex={view === v ? 0 : -1}
-              onClick={() => setView(v)}
-              onKeyDown={onTabKey}
-            >
-              {v === 'check' ? <IconList size={18} /> : <IconTrend size={18} />}
-              {v === 'check' ? dict.tabCheck : dict.tabHistory}
-            </button>
+          {(['check', 'history'] as const).map((v, i) => (
+            // a space between the tabs keeps their names apart in extracted text (grid items: not drawn)
+            <Fragment key={v}>
+              {i > 0 && ' '}
+              <button
+                type="button"
+                role="tab"
+                id={`tab-${v}`}
+                class="tab"
+                aria-selected={view === v}
+                aria-controls={`panel-${v}`}
+                tabIndex={view === v ? 0 : -1}
+                onClick={() => setView(v)}
+                onKeyDown={onTabKey}
+              >
+                {v === 'check' ? <IconList size={18} /> : <IconTrend size={18} />}
+                {v === 'check' ? dict.tabCheck : dict.tabHistory}
+              </button>
+            </Fragment>
           ))}
         </div>
 
         <div id="panel-check" role="tabpanel" aria-labelledby="tab-check" class="panel" hidden={view !== 'check'}>
-          <DateNav dict={dict} locale={meta.locale} date={viewDate} today={today} onChange={setDate} />
+          <DateNav dict={dict} locale={meta.locale} date={viewDate} today={today} onChange={navigateDate} />
           <ProgressCard dict={dict} done={done} total={total} streak={streak} />
           <Checklist
             dict={dict}
@@ -583,7 +637,7 @@ export function App({ lang, store, ssr = false }: AppProps) {
           onReset={reset}
         />
       )}
-      <Toasts dict={dict} toasts={toasts} onDismiss={dismiss} />
+      <Toasts dict={dict} toasts={toasts} onDismiss={dismiss} onHold={hold} />
       <p class="sr-only" aria-live="polite">
         {announcement}
       </p>

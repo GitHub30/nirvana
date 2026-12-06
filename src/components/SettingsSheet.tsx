@@ -3,6 +3,7 @@ import { fmt } from '../i18n';
 import type { Dict } from '../i18n/types';
 import type { Session } from '../lib/auth';
 import { APP_VERSION } from '../lib/config';
+import { useHeightVar } from '../lib/hooks';
 import type { SyncState } from '../lib/sync';
 import type { ThemePref } from '../lib/theme';
 import {
@@ -53,6 +54,8 @@ export function SettingsSheet(p: SheetProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const gsiBox = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const head = useRef<HTMLDivElement>(null);
+  useHeightVar(head, '--sheet-head-h'); // focus scrolling in the sheet keeps clear of its sticky head
 
   useEffect(() => {
     const d = dialog.current;
@@ -108,7 +111,7 @@ export function SettingsSheet(p: SheetProps) {
       }}
     >
       <div class="sheet-inner">
-        <div class="sheet-head">
+        <div class="sheet-head" ref={head}>
           <h2 id="settings-title">{dict.settings}</h2>
           <button type="button" class="icon-btn" aria-label={dict.close} title={dict.close} onClick={p.onClose}>
             <IconX />

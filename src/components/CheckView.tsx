@@ -1,24 +1,26 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { fmt } from '../i18n';
 import type { Dict } from '../i18n/types';
 import { addDays, fromKey } from '../lib/date';
 import { MAX_ITEMS, MAX_TEXT } from '../lib/kv';
 import { type Item, splitTitle } from '../lib/model';
-import { IconCheck, IconChevronLeft, IconChevronRight, IconFlame, IconGrip, IconPlus, IconTrash } from './icons';
+import {
+  IconCheck,
+  IconChevronDown,
+  IconChevronLeft,
+  IconChevronRight,
+  IconChevronUp,
+  IconFlame,
+  IconGrip,
+  IconPlus,
+  IconTrash,
+} from './icons';
 
 // ------------------------------------------------------------------ date nav
 
-interface DateNavProps {
-  dict: Dict;
-  locale: string;
-  date: string | null;
-  today: string | null;
-  onChange: (date: string) => void;
-}
-
-export function DateNav({ dict, locale, date, today, onChange }: DateNavProps) {
-  const isToday = !date || date === today;
-  const rel = isToday ? dict.today : today && date === addDays(today, -1) ? dict.yesterday : '';
+/** The day shown, as the date nav writes it: relative ("Today"/"Yesterday", else '') and in full. */
+export function dateText(dict: Dict, locale: string, date: string | null, today: string | null): { rel: string; full: string } {
+  const rel = !date || date === today ? dict.today : today && date === addDays(today, -1) ? dict.yesterday : '';
   const full = date
     ? new Intl.DateTimeFormat(locale, {
         year: today && date.slice(0, 4) !== today.slice(0, 4) ? 'numeric' : undefined,
@@ -27,9 +29,33 @@ export function DateNav({ dict, locale, date, today, onChange }: DateNavProps) {
         weekday: 'short',
       }).format(fromKey(date))
     : '';
+  return { rel, full };
+}
+
+interface DateNavProps {
+  dict: Dict;
+  locale: string;
+  date: string | null;
+  today: string | null;
+  /** a day picked here (the caller announces it: the heading is not a live region) */
+  onChange: (date: string) => void;
+}
+
+export function DateNav({ dict, locale, date, today, onChange }: DateNavProps) {
+  const prevRef = useRef<HTMLButtonElement>(null);
+  const isToday = !date || date === today;
+  // Reaching today removes the back-to-today chip and disables "next day": keyboard focus continues on
+  // "previous day" instead of falling back to <body>.
+  const goToday = () => {
+    if (!today) return;
+    onChange(today);
+    requestAnimationFrame(() => prevRef.current?.focus());
+  };
+  const { rel, full } = dateText(dict, locale, date, today);
   return (
     <div class="datenav">
       <button
+        ref={prevRef}
         type="button"
         class="icon-btn"
         aria-label={dict.prevDay}
@@ -42,12 +68,13 @@ export function DateNav({ dict, locale, date, today, onChange }: DateNavProps) {
         <div class="date-top">
           {rel && <span class="date-rel">{rel}</span>}
           {!isToday && (
-            <button type="button" class="chip chip-sm" onClick={() => today && onChange(today)}>
+            <button type="button" class="chip chip-sm" onClick={goToday}>
               {dict.backToToday}
             </button>
           )}
         </div>
-        <h2 class="date-full">{full || ' '}</h2>
+        {/* the prerendered page does not know the visitor's date: it names the day for readers without scripts */}
+        <h2 class="date-full">{full || <span class="sr-only">{dict.today}</span>}</h2>
       </div>
       {isToday ? (
         <button type="button" class="icon-btn" aria-label={dict.nextDay} title={dict.nextDay} disabled>
@@ -59,7 +86,12 @@ export function DateNav({ dict, locale, date, today, onChange }: DateNavProps) {
           class="icon-btn"
           aria-label={dict.nextDay}
           title={dict.nextDay}
-          onClick={() => date && onChange(addDays(date, 1))}
+          onClick={() => {
+            if (!date) return;
+            const next = addDays(date, 1);
+            if (next === today) goToday();
+            else onChange(next);
+          }}
         >
           <IconChevronRight />
         </button>
@@ -143,12 +175,8 @@ export function Checklist(props: ChecklistProps) {
     <section class="checklist" aria-labelledby="checklist-title">
       <div class="section-head">
         <h2 id="checklist-title">{dict.checklist}</h2>
-        <button
-          type="button"
-          class={editing ? 'chip chip-accent' : 'chip'}
-          aria-pressed={editing}
-          onClick={() => onEditMode(!editing)}
-        >
+        {/* the label itself changes (Edit ↔ Done), so no aria-pressed: "Done, pressed" would contradict it */}
+        <button type="button" class={editing ? 'chip chip-accent' : 'chip'} onClick={() => onEditMode(!editing)}>
           {editing ? dict.done : dict.edit}
         </button>
       </div>
@@ -171,6 +199,8 @@ function ItemText({ text }: { text: string }) {
   return (
     <span class="item-text">
       {title && <strong class="item-title">{title}</strong>}
+      {/* separate words for text extraction and accessible-name checks (flex items: the space is not drawn) */}
+      {title && ' '}
       <span class={title ? 'item-desc' : 'item-plain'}>{desc}</span>
     </span>
   );
@@ -191,7 +221,7 @@ function CheckList({
       {items.map((item) => {
         const on = checked.has(item.id);
         return (
-          <li key={item.id} class={on ? 'item checked' : 'item'}>
+          <li key={item.id} class={on ? 'item checked' : 'item'} data-id={item.id}>
             <label class="check">
               <input
                 type="checkbox"
@@ -216,21 +246,37 @@ function CheckList({
 function EditList({ dict, items, onRename, onDelete, onMove }: ChecklistProps) {
   const listRef = useRef<HTMLUListElement>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [focusId, setFocusId] = useState<string | null>(null);
+  /** control to focus after the coming render, when the focused one is moved, replaced or removed by it */
+  const focusNext = useRef<string | null>(null);
   const drag = useDragReorder(listRef, (from, to) => onMove(from, to, false));
 
-  useEffect(() => {
-    if (!focusId) return;
-    listRef.current?.querySelector<HTMLButtonElement>(`[data-handle="${focusId}"]`)?.focus();
-    setFocusId(null);
-  }, [focusId, items]);
+  // runs at commit (before paint) after every render, so focus never rests on <body>
+  useLayoutEffect(() => {
+    const sel = focusNext.current;
+    if (!sel) return;
+    focusNext.current = null;
+    const active = document.activeElement;
+    if (active && active !== document.body) return; // focus survived or the user moved it: leave it
+    document.querySelector<HTMLElement>(sel)?.focus();
+  });
+
+  const remove = (index: number, id: string) => {
+    const next = items[index + 1] ?? items[index - 1];
+    focusNext.current = next ? `[data-id="${next.id}"] .item-edit` : '#add-input';
+    onDelete(id);
+  };
+
+  /** One step up or down (arrow keys on the handle, or the move buttons): announced, and focus stays on the control used. */
+  const step = (index: number, to: number, focusSel: string): boolean => {
+    if (to < 0 || to >= items.length) return false;
+    focusNext.current = focusSel;
+    onMove(index, to, true);
+    return true;
+  };
 
   const onHandleKey = (e: KeyboardEvent, index: number, id: string) => {
     const to = e.key === 'ArrowUp' ? index - 1 : e.key === 'ArrowDown' ? index + 1 : -1;
-    if (to < 0 || to >= items.length) return;
-    e.preventDefault();
-    onMove(index, to, true);
-    setFocusId(id);
+    if (step(index, to, `[data-handle="${id}"]`)) e.preventDefault();
   };
 
   return (
@@ -242,6 +288,7 @@ function EditList({ dict, items, onRename, onDelete, onMove }: ChecklistProps) {
         {items.map((item, index) => (
           <li key={item.id} class="item edit-row" data-id={item.id}>
             <button
+              key="handle"
               type="button"
               class="handle"
               data-handle={item.id}
@@ -254,15 +301,18 @@ function EditList({ dict, items, onRename, onDelete, onMove }: ChecklistProps) {
             </button>
             {editingId === item.id ? (
               <EditField
+                key="field"
                 dict={dict}
                 initial={item.text}
-                onDone={(text) => {
+                onDone={(text, viaKeyboard) => {
+                  if (viaKeyboard) focusNext.current = `[data-id="${item.id}"] .item-edit`; // Enter / Escape
                   setEditingId(null);
                   if (text !== null) onRename(item.id, text);
                 }}
               />
             ) : (
               <button
+                key="text"
                 type="button"
                 class="item-edit"
                 aria-label={fmt(dict.editItem, { text: item.text })}
@@ -271,12 +321,43 @@ function EditList({ dict, items, onRename, onDelete, onMove }: ChecklistProps) {
                 <ItemText text={item.text} />
               </button>
             )}
+            {/* a single-pointer alternative to dragging (WCAG 2.5.7); keyboards use the arrow keys on the handle */}
+            <span key="move" class="move-btns">
+              <button
+                type="button"
+                class="move-btn"
+                data-move="up"
+                tabIndex={-1}
+                // keep an open rename field focused until the click lands (its blur re-lays out the row)
+                onMouseDown={(e) => e.preventDefault()}
+                aria-label={fmt(dict.moveUp, { text: item.text })}
+                title={fmt(dict.moveUp, { text: item.text })}
+                aria-disabled={index === 0 || undefined}
+                onClick={() => step(index, index - 1, `[data-id="${item.id}"] [data-move="up"]`)}
+              >
+                <IconChevronUp size={18} />
+              </button>
+              <button
+                type="button"
+                class="move-btn"
+                data-move="down"
+                tabIndex={-1}
+                onMouseDown={(e) => e.preventDefault()}
+                aria-label={fmt(dict.moveDown, { text: item.text })}
+                title={fmt(dict.moveDown, { text: item.text })}
+                aria-disabled={index === items.length - 1 || undefined}
+                onClick={() => step(index, index + 1, `[data-id="${item.id}"] [data-move="down"]`)}
+              >
+                <IconChevronDown size={18} />
+              </button>
+            </span>
             <button
+              key="delete"
               type="button"
               class="icon-btn danger"
               aria-label={fmt(dict.deleteItem, { text: item.text })}
               title={fmt(dict.deleteItem, { text: item.text })}
-              onClick={() => onDelete(item.id)}
+              onClick={() => remove(index, item.id)}
             >
               <IconTrash size={18} />
             </button>
@@ -287,7 +368,7 @@ function EditList({ dict, items, onRename, onDelete, onMove }: ChecklistProps) {
   );
 }
 
-function EditField({ dict, initial, onDone }: { dict: Dict; initial: string; onDone: (text: string | null) => void }) {
+function EditField({ dict, initial, onDone }: { dict: Dict; initial: string; onDone: (text: string | null, viaKeyboard: boolean) => void }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   const finished = useRef(false);
   useEffect(() => {
@@ -296,10 +377,10 @@ function EditField({ dict, initial, onDone }: { dict: Dict; initial: string; onD
     el.focus();
     el.setSelectionRange(el.value.length, el.value.length);
   }, []);
-  const finish = (text: string | null) => {
+  const finish = (text: string | null, viaKeyboard: boolean) => {
     if (finished.current) return;
     finished.current = true;
-    onDone(text);
+    onDone(text, viaKeyboard);
   };
   return (
     <div class="edit-field">
@@ -314,14 +395,14 @@ function EditField({ dict, initial, onDone }: { dict: Dict; initial: string; onD
         onKeyDown={(e) => {
           if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
             e.preventDefault();
-            finish(e.currentTarget.value);
+            finish(e.currentTarget.value, true);
           } else if (e.key === 'Escape') {
             e.preventDefault();
             e.stopPropagation();
-            finish(null);
+            finish(null, true);
           }
         }}
-        onBlur={(e) => finish(e.currentTarget.value)}
+        onBlur={(e) => finish(e.currentTarget.value, false)}
       />
       <span id="edit-hint" class="sr-only">
         {dict.editHint}
@@ -405,7 +486,7 @@ function useDragReorder(listRef: { current: HTMLUListElement | null }, commit: (
         const rows = [...listRef.current.children] as HTMLElement[];
         if (rows.length < 2) return;
         e.preventDefault();
-        handle.focus();
+        handle.focus({ preventScroll: true }); // the drag measures from where the row is now
         handle.setPointerCapture(e.pointerId);
         const rects = rows.map((r) => r.getBoundingClientRect());
         const gap = rects.length > 1 ? rects[1]!.top - rects[0]!.bottom : 0;

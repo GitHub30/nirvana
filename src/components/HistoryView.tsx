@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'preact/hooks';
-import { fmt } from '../i18n';
+import { fmt, fmtCount } from '../i18n';
 import type { LangMeta } from '../i18n/langs';
 import type { Dict } from '../i18n/types';
 import { addMonths, fromKey, monthGrid, monthKey } from '../lib/date';
@@ -70,11 +70,11 @@ export function HistoryView({ dict, meta, model, today, onPick }: HistoryProps) 
             <dt>
               <IconFlame size={14} /> {dict.currentStreak}
             </dt>
-            <dd>{fmt(dict.daysUnit, { n: stats.streak })}</dd>
+            <dd>{fmtCount(meta.locale, dict.daysUnit, stats.streak)}</dd>
           </div>
           <div class="stat">
             <dt>{dict.bestStreak}</dt>
-            <dd>{fmt(dict.daysUnit, { n: stats.best })}</dd>
+            <dd>{fmtCount(meta.locale, dict.daysUnit, stats.best)}</dd>
           </div>
         </dl>
       </section>
@@ -157,7 +157,7 @@ export function HistoryView({ dict, meta, model, today, onPick }: HistoryProps) 
           <p class="empty">{dict.itemStatsEmpty}</p>
         ) : (
           <>
-            <p class="hint">{fmt(dict.itemStatsBasis, { n: stats.items.basis })}</p>
+            <p class="hint">{fmtCount(meta.locale, dict.itemStatsBasis, stats.items.basis)}</p>
             <ul class="bars">
               {stats.items.stats.map(({ item, rate, done }) => {
                 const { title, desc } = splitTitle(item.text);

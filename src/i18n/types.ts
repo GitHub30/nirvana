@@ -1,3 +1,9 @@
+/**
+ * A message with a count {n}: one string where the language does not change words for the number,
+ * else one per plural category it uses (Intl.PluralRules; `other` is required).
+ */
+export type Plural = string | ({ other: string } & Partial<Record<Intl.LDMLPluralRule, string>>);
+
 export interface Dict {
   appName: string;
   tagline: string;
@@ -50,6 +56,10 @@ export interface Dict {
   /** {text} */
   reorder: string;
   reorderHelp: string;
+  /** {text} */
+  moveUp: string;
+  /** {text} */
+  moveDown: string;
   /** {text} {pos} */
   moved: string;
   /** {text} */
@@ -82,10 +92,10 @@ export interface Dict {
   currentStreak: string;
   bestStreak: string;
   /** {n} */
-  daysUnit: string;
+  daysUnit: Plural;
   itemStats: string;
   /** {n} */
-  itemStatsBasis: string;
+  itemStatsBasis: Plural;
   itemStatsEmpty: string;
   noData: string;
 
@@ -125,7 +135,7 @@ export interface Dict {
   exportData: string;
   importData: string;
   /** {n} */
-  importDone: string;
+  importDone: Plural;
   importFailed: string;
   resetItems: string;
   resetConfirm: string;

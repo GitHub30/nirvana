@@ -18,6 +18,17 @@ export interface Toast {
   action?: ToastAction;
   /** ms; 0 = sticky */
   duration: number;
+  /** language tag of a toast written in another language than the page (WCAG 3.1.2) */
+  lang?: string;
+  /** label of its close button, when the toast is in another language */
+  dismissLabel?: string;
+}
+
+export interface ToastOptions {
+  action?: ToastAction;
+  duration?: number;
+  lang?: string;
+  dismissLabel?: string;
 }
 
 let toastSeq = 0;
@@ -32,19 +43,33 @@ export function useToasts() {
     setToasts((ts) => ts.filter((t) => t.id !== id));
   }, []);
 
-  const show = useCallback(
-    (message: string, opts: { action?: ToastAction; duration?: number } = {}) => {
-      const id = ++toastSeq;
-      const duration = opts.duration ?? (opts.action ? 7000 : 4000);
-      setToasts((ts) => [...ts.slice(-2), { id, message, duration, ...(opts.action ? { action: opts.action } : {}) }]);
-      if (duration > 0) timers.current.set(id, setTimeout(() => dismiss(id), duration));
-      return id;
+  /** (Re)starts a toast's timer; 0 = no timer. */
+  const arm = useCallback(
+    (id: number, ms: number) => {
+      clearTimeout(timers.current.get(id));
+      timers.current.delete(id);
+      if (ms > 0) timers.current.set(id, setTimeout(() => dismiss(id), ms));
     },
     [dismiss],
   );
 
+  const show = useCallback(
+    (message: string, opts: ToastOptions = {}) => {
+      const id = ++toastSeq;
+      // A toast with an action (undo) stays until used or dismissed: no time limit on the action (WCAG 2.2.1).
+      const { duration = opts.action ? 0 : 4000, ...rest } = opts;
+      setToasts((ts) => [...ts.slice(-2), { id, message, duration, ...rest }]);
+      arm(id, duration);
+      return id;
+    },
+    [arm],
+  );
+
+  /** Holds a timed toast while it is hovered or focused; it gets its full time again when released. */
+  const hold = useCallback((t: Toast, held: boolean) => arm(t.id, held ? 0 : t.duration), [arm]);
+
   useEffect(() => () => timers.current.forEach(clearTimeout), []);
-  return { toasts, show, dismiss };
+  return { toasts, show, dismiss, hold };
 }
 
 /** Polite screen-reader announcements. */
@@ -55,6 +80,21 @@ export function useAnnouncer() {
     requestAnimationFrame(() => setMessage(m));
   }, []);
   return { message, announce };
+}
+
+/** Keeps a CSS custom property on <html> at an element's current height in px (sticky bars, toasts). */
+export function useHeightVar(ref: { current: HTMLElement | null }, name: string) {
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver !== 'function') return;
+    const root = document.documentElement.style;
+    const ro = new ResizeObserver(() => root.setProperty(name, `${el.offsetHeight}px`));
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      root.removeProperty(name);
+    };
+  }, [ref, name]);
 }
 
 export function useMediaQuery(query: string, ssrValue = false): boolean {

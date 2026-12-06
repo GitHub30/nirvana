@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, type Frame, type Page, test } from '@playwright/test';
 
 /**
  * The service worker: the app works offline from the build it cached, and a cached file that
@@ -90,6 +90,24 @@ test('works offline and never serves a tampered cache entry', async ({ page, con
   await expect(page).not.toHaveTitle('PWNED');
   await expect(page.getByRole('checkbox')).toHaveCount(22);
 
+  // ... also when Korean is the saved language: the stand-in is shown once, not "redirected" to its
+  // own address over and over, and it does not change the saved language
+  await page.evaluate(() => localStorage.setItem('nirvana:lang', 'ko'));
+  let navigations = 0;
+  const count = (f: Frame) => {
+    if (f === page.mainFrame()) navigations++;
+  };
+  page.on('framenavigated', count);
+  await page.goto(ko);
+  await expect(page.getByRole('checkbox')).toHaveCount(22);
+  await page.waitForTimeout(1000);
+  page.off('framenavigated', count);
+  expect(navigations).toBe(1);
+  await expect(page.locator('html')).toHaveAttribute('data-lang', 'ja');
+  expect(new URL(page.url()).pathname).toBe('/nirvana/ko/');
+  expect(await page.evaluate(() => localStorage.getItem('nirvana:lang'))).toBe('ko');
+  await page.evaluate(() => localStorage.removeItem('nirvana:lang'));
+
   // back online, the page is stored again from the network, so it works offline again
   await context.setOffline(false);
   await page.goto('/nirvana/ko/');
@@ -118,4 +136,61 @@ test('a cache emptied by another page of the origin fills again online, and work
   // a page that is not built is not stood in for: offline it fails as without the worker
   await expect(page.goto('/nirvana/sitemap.xml')).rejects.toThrow();
   await context.setOffline(false);
+});
+
+/** "Is this script part of your build?", asked of the worker in control (as the page does when one takes over). */
+function askBuilt(page: Page, data: unknown) {
+  return page.evaluate(
+    (data) =>
+      new Promise((resolve) => {
+        const { port1, port2 } = new MessageChannel();
+        port1.onmessage = (e) => resolve(e.data);
+        setTimeout(() => resolve('no answer'), 2000);
+        navigator.serviceWorker.controller!.postMessage(data, [port2]);
+      }),
+    data,
+  );
+}
+
+const UPDATE = '新しいバージョンがあります';
+
+test('a new worker of the build the page already runs does not offer a reload', async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as unknown as { __cc: number }).__cc = 0;
+    navigator.serviceWorker?.addEventListener('controllerchange', () => (window as unknown as { __cc: number }).__cc++);
+  });
+  await controlled(page);
+  const entry = await page.evaluate(() => new URL((document.querySelector('script[type=module][src]') as HTMLScriptElement).src).pathname);
+  expect(await askBuilt(page, { type: 'built?', path: entry })).toBe(true);
+  expect(await askBuilt(page, { type: 'built?', path: '/nirvana/assets/index-older.js' })).toBe(false);
+  expect(await askBuilt(page, { type: 'built?', path: '__proto__' })).toBe(false);
+  expect(await askBuilt(page, { type: 'built?', path: 42 })).toBe('no answer');
+
+  // the same build under another script address: a new worker that takes over this page (as after a
+  // deploy, when the page itself already came from the network)
+  await page.evaluate(() => navigator.serviceWorker.register('/nirvana/sw.js?same-build', { scope: '/nirvana/' }));
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __cc: number }).__cc)).toBe(1);
+  await page.waitForTimeout(500);
+  await expect(page.getByText(UPDATE)).toHaveCount(0);
+});
+
+test('a page that runs another build than the worker that takes over is offered a reload', async ({ page, context }) => {
+  await context.route('https://accounts.google.com/**', (route) => route.fulfill({ contentType: 'text/javascript', body: NOOP_GSI }));
+  // this page runs the app from an address the build does not have (as an older build would)
+  let entry = '';
+  await context.route('**/nirvana/assets/older-build.js', async (route) => {
+    const res = await route.fetch({ url: new URL(entry, route.request().url()).href });
+    await route.fulfill({ response: res });
+  });
+  await context.route(/\/nirvana\/$/, async (route) => {
+    if (!route.request().isNavigationRequest()) return route.fallback();
+    const res = await route.fetch();
+    const html = await res.text();
+    entry = html.match(/<script type="module" src="([^"]+)"/)![1]!;
+    await route.fulfill({ response: res, body: html.replace(entry, '/nirvana/assets/older-build.js') });
+  });
+  await page.goto('/nirvana/');
+  await expect(page.getByRole('checkbox')).toHaveCount(22);
+  // first visit: the worker installs and takes over, and its build does not have this page's script
+  await expect(page.getByText(UPDATE)).toBeVisible();
 });
