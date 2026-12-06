@@ -269,11 +269,15 @@ export function App({ lang, store, ssr = false }: AppProps) {
         setSignedOut(false);
         sync?.start(s);
         show(fmt(dict.signedIn, { name: s.user.name }));
-      } catch {
-        show(dict.signInFailed);
+      } catch (e) {
+        // the account was deleted today and the day's budget is used up: it can be created again tomorrow (UTC)
+        if (e instanceof ApiError && e.code === 'quota_exceeded' && e.resetAt) {
+          const time = new Intl.DateTimeFormat(meta.locale, { dateStyle: 'short', timeStyle: 'short' }).format(new Date(e.resetAt));
+          show(fmt(dict.signInLimited, { time }), { duration: 8000 });
+        } else show(dict.signInFailed);
       }
     },
-    [dict, show, store, sync],
+    [dict, meta.locale, show, store, sync],
   );
   const credentialRef = useRef(onCredential);
   credentialRef.current = onCredential;

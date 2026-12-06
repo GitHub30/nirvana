@@ -80,13 +80,6 @@ class RetryLater extends Error {
   }
 }
 
-/** This device could not save what was pulled (storage full): the cursor must not move past it. */
-class NotSaved extends Error {
-  constructor() {
-    super('not_saved');
-  }
-}
-
 export interface SyncHooks {
   getSession(): Session | null;
   onSession(session: Session): void;
@@ -118,7 +111,14 @@ export class SyncEngine {
   private abort: AbortController | null = null;
   /** no request before this time (device clock), as the server asked */
   private retryAt = 0;
+  /**
+   * The sync state of this tab. On disk it never says more than the data on disk: when this device
+   * cannot save (storage full), it moves on in memory only, so this tab does not pull again what it
+   * holds, and a reload pulls it again from the state on disk.
+   */
   private persisted: Persisted | null = readJson<Persisted>(PREF_SYNC);
+  /** saved before the server sent epochs: everything is sent again once (see the constructor) */
+  private resendAll = false;
 
   constructor(
     private store: Store,
@@ -126,8 +126,12 @@ export class SyncEngine {
   ) {
     const p = this.persisted;
     if (p && (!isCursor(p.cursor) || typeof p.sub !== 'string')) this.persisted = null;
-    // saved before the server sent epochs: whether the account was re-created since cannot be told, so pull it all once
-    else if (p && p.epoch === undefined && p.cursor[0] > 0) this.persisted = { ...p, cursor: [0, ''] };
+    // saved before the server sent epochs: whether the account was re-created since cannot be told,
+    // so pull it all once and send everything once (what the server already has writes nothing)
+    else if (p && p.epoch === undefined && p.cursor[0] > 0) {
+      this.persisted = { ...p, cursor: [0, ''] };
+      this.resendAll = true;
+    }
     if (typeof this.persisted?.offset === 'number') store.setClockOffset(this.persisted.offset);
   }
 
@@ -147,9 +151,10 @@ export class SyncEngine {
     return this.persisted?.sub ?? null;
   }
 
-  private save(p: Persisted | null): void {
+  /** `onDisk` false: the store could not save, so the state moves on in this tab only (see `persisted`). */
+  private save(p: Persisted | null, onDisk = true): void {
     this.persisted = p;
-    writeJson(PREF_SYNC, p);
+    if (onDisk) writeJson(PREF_SYNC, p);
   }
 
   /** Drops whatever is in flight: its response must not touch the new state. */
@@ -165,6 +170,7 @@ export class SyncEngine {
     this.cancel();
     if (!this.persisted || this.persisted.sub !== session.sub) {
       this.retryAt = 0;
+      this.resendAll = false; // another account: the store is marked to send everything to it anyway
       this.save({ sub: session.sub, cursor: [0, ''], lastSync: null, ...(this.persisted?.offset !== undefined ? { offset: this.persisted.offset } : {}) });
     }
     this.state = { status: 'idle', lastSync: this.persisted!.lastSync };
@@ -240,6 +246,10 @@ export class SyncEngine {
     const live = () => gen === this.generation;
     const abort = new AbortController();
     this.abort = abort;
+    if (this.resendAll) {
+      this.resendAll = false;
+      this.store.markAllDirty();
+    }
     this.set('syncing');
     let done = false;
     let lastSent = '';
@@ -316,9 +326,8 @@ export class SyncEngine {
         }
 
         this.store.applyRemote(data.changes);
-        // the pulled data must be on disk before the cursor that says this device has it
-        if (this.store.pendingSave && !this.store.flush()) throw new NotSaved();
-        this.save(next);
+        // the pulled data must be on disk before the cursor that says this device has it (see `persisted`)
+        this.save(next, !this.store.pendingSave || this.store.flush());
         if (data.token && typeof data.exp === 'number') this.hooks.onSession({ ...session, token: data.token, exp: data.exp });
         const blocked = (next.pausedUntil ?? 0) > this.store.now();
         if (!data.more && (blocked || !this.store.hasDirty(this.held(next)))) {

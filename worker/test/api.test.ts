@@ -1,21 +1,26 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { compareCodePoints, encodeValue, incomingWins } from '../../src/lib/kv';
 import { b64urlEncode, utf8 } from '../src/b64';
 import {
   DAILY_READ_LIMIT,
   DAILY_WRITE_LIMIT,
+  DELETE_AT_ONCE,
+  housekeeping,
   MAX_BOOKKEEPING_WRITES,
   MAX_BYTES,
   MAX_KEYS,
   nextUtcDay,
   PULL_LIMIT,
+  PURGE_PER_RUN,
   push,
   READ_CHARGE_MIN,
   SIGN_OUT_RESERVE,
 } from '../src/db';
 import { GOOGLE_JWKS_URL, resetGoogleKeyCache, verifyGoogleIdToken } from '../src/google';
-import { handle } from '../src/index';
-import { newClaims, renewClaims, SESSION_MAX_AGE_S, signSession, verifySession } from '../src/session';
+import worker, { handle } from '../src/index';
+import { accountTag, newClaims, renewClaims, SESSION_MAX_AGE_S, signSession, verifySession } from '../src/session';
 import type { Env, RateLimiter } from '../src/types';
 import { createTestD1 } from './d1';
 
@@ -174,6 +179,13 @@ function makeEnv(): Env & { DB: ReturnType<typeof createTestD1> } {
 /** Rows written to the database so far (what D1 bills, minus index entries). */
 const totalChanges = (env: ReturnType<typeof makeEnv>) => (env.DB.raw.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
 const userRow = (env: ReturnType<typeof makeEnv>, sub = '1234567890') => env.DB.raw.prepare('SELECT * FROM users WHERE sub = ?').get(sub) as Record<string, number | string>;
+/** The account as push() and deleteUser() take it. */
+const account = (env: ReturnType<typeof makeEnv>, sub = '1234567890') => {
+  const u = userRow(env, sub);
+  return { sub, gen: Number(u.gen), owner: String(u.owner) };
+};
+const count = (env: ReturnType<typeof makeEnv>, sql: string, ...params: (string | number)[]) =>
+  (env.DB.raw.prepare(`SELECT count(*) AS n FROM ${sql}`).get(...params) as { n: number }).n;
 
 function req(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Request {
   return new Request(`https://nirvana-api.example.workers.dev${path}`, {
@@ -434,10 +446,9 @@ describe('API', () => {
   it('a write batch that no longer fits the budget writes nothing (not even the account row)', async () => {
     const env = makeEnv();
     const a = await signIn(env);
-    const gen = (userRow(env).gen as number);
     env.DB.raw.prepare("UPDATE users SET quota_day = '2026-12-06', quota_used = ?").run(DAILY_WRITE_LIMIT - 2);
     const before = totalChanges(env);
-    const rev = await push(env.DB, '1234567890', gen, { rows: [['n:2026-12-06', '3', NOW]], reads: 0 }, NOW);
+    const rev = await push(env.DB, account(env), { rows: [['n:2026-12-06', '3', NOW]], reads: 0 }, NOW);
     expect(rev).toBeNull();
     expect(totalChanges(env)).toBe(before);
     expect(userRow(env).rev).toBe(0);
@@ -590,8 +601,8 @@ describe('API', () => {
     const a = await signIn(env);
     const b = await signIn(env);
     const logout = (token: string) => handle(req('POST', '/api/logout', undefined, { Authorization: `Bearer ${token}` }), env, NOW);
-    // the write budget is used up, and the bookkeeping of reads went past it as far as it ever can
-    env.DB.raw.prepare("UPDATE users SET quota_day = '2026-12-06', quota_used = ?").run(DAILY_WRITE_LIMIT + MAX_BOOKKEEPING_WRITES);
+    // the write budget is used up (what requests read is recorded outside it: see the bookkeeping test)
+    env.DB.raw.prepare("UPDATE users SET quota_day = '2026-12-06', quota_used = ?").run(DAILY_WRITE_LIMIT);
     expect((await sync(env, a.token, null, [['c:2026-12-06:d01', 1, NOW]])).body.deferred).toEqual(['c:2026-12-06:d01']);
     const used = Number(userRow(env).quota_used);
     expect((await logout(a.token)).status).toBe(200);
@@ -605,51 +616,160 @@ describe('API', () => {
     env.RATE_LIMITER = undefined;
     expect((await sync(env, b.token, null, [])).status).toBe(401);
 
-    // only sign-outs beyond the reserve, which reading cannot reach, are refused
+    // only sign-outs beyond the reserve, which nothing else uses, are refused
     const c = await signIn(env);
     env.DB.raw.prepare('UPDATE users SET quota_used = ?').run(DAILY_WRITE_LIMIT + SIGN_OUT_RESERVE - 2);
     const r = await logout(c.token);
     expect(r.status).toBe(429);
     expect(await r.json()).toMatchObject({ error: 'quota_exceeded', quotaResetAt: nextUtcDay(NOW) });
-    expect(SIGN_OUT_RESERVE).toBeGreaterThan(MAX_BOOKKEEPING_WRITES);
   });
 
   it('deleting the account does not renew its budgets for the day, and keeps no readable account id', async () => {
     const env = makeEnv();
     let a = await signIn(env);
     const entries = (n: number, from = 0) => Array.from({ length: n }, (_, i) => [`n:${dayKey(Date.UTC(2020, 0, 1), from + i)}`, 3, NOW - 1000]);
-    for (let i = 0; i < 6; i++) await sync(env, a.token, null, entries(1000, i * 1000));
-    expect((await sync(env, a.token, null, entries(1, 6000))).body.deferred).toHaveLength(1);
+    await sync(env, a.token, null, entries(1000));
+    await sync(env, a.token, null, entries(1000, 1000));
     const spent = { quota: Number(userRow(env).quota_used), read: Number(userRow(env).read_used), keys: Number(userRow(env).key_count) };
-    expect(spent.quota).toBeGreaterThan(DAILY_WRITE_LIMIT - 3);
+    expect(spent.keys).toBe(2000);
 
     expect((await handle(req('DELETE', '/api/account', undefined, { Authorization: `Bearer ${a.token}` }), env, NOW)).status).toBe(200);
     // what is kept until the day is over: a keyed hash, the day and two counters
     const kept = env.DB.raw.prepare('SELECT * FROM spent').all() as Record<string, unknown>[];
     expect(kept).toHaveLength(1);
     expect(JSON.stringify(kept)).not.toContain('1234567890');
-    expect(kept[0]).toMatchObject({ day: '2026-12-06', quota_used: spent.quota + 2 * spent.keys + 3 });
+    // charged: two rows per entry removed, and the account, spent and purge rows
+    const charged = spent.quota + 2 * spent.keys + 6;
+    expect(kept[0]).toMatchObject({ day: '2026-12-06', quota_used: charged, read_used: spent.read });
+    expect(count(env, 'kv')).toBe(0);
+    expect(count(env, 'purge')).toBe(0);
 
-    // signing in again the same day: the account starts with what it spent, deletion included
+    // signing in again the same day: the account starts with what it spent, deletion and creation included
+    const del = (token: string, at: number) => handle(req('DELETE', '/api/account', undefined, { Authorization: `Bearer ${token}` }), env, at);
     a = await signIn(env, '1234567890', NOW + 1000);
-    expect(userRow(env)).toMatchObject({ quota_day: '2026-12-06', quota_used: spent.quota + 2 * spent.keys + 3, read_used: spent.read });
-    const r = await sync(env, a.token, null, entries(1000), NOW + 2000);
-    expect(r.body.deferred).toHaveLength(1000);
-    expect((env.DB.raw.prepare('SELECT count(*) AS n FROM kv').get() as { n: number }).n).toBe(0);
+    expect(userRow(env)).toMatchObject({ quota_day: '2026-12-06', quota_used: charged + 2, read_used: spent.read });
     // the read budget is carried over too
     env.DB.raw.prepare('UPDATE users SET read_used = ?').run(DAILY_READ_LIMIT);
-    await handle(req('DELETE', '/api/account', undefined, { Authorization: `Bearer ${a.token}` }), env, NOW + 3000);
-    a = await signIn(env, '1234567890', NOW + 4000);
-    expect((await sync(env, a.token, null, [], NOW + 5000)).status).toBe(429);
+    expect((await del(a.token, NOW + 2000)).status).toBe(200);
+    a = await signIn(env, '1234567890', NOW + 3000);
+    expect((await sync(env, a.token, null, [], NOW + 4000)).status).toBe(429);
+    env.DB.raw.prepare('UPDATE users SET read_used = 0').run();
+    // what is left of the write budget is all it can write
+    const left = DAILY_WRITE_LIMIT - Number(userRow(env).quota_used);
+    expect(left).toBe(DAILY_WRITE_LIMIT - charged - 2 - 6 - 2);
+    expect((await sync(env, a.token, null, entries(1000), NOW + 5000)).body.deferred).toHaveLength(1000 - Math.floor((left - 1) / 2));
+    // and once that is used up, deleting it does not let it start over
+    expect((await del(a.token, NOW + 6000)).status).toBe(200);
+    const t = Math.floor(NOW / 1000);
+    const again = await handle(req('POST', '/api/auth/google', { credential: await jwt(idClaims({ iat: t - 10, exp: t + 3600 })) }), env, NOW + 7000);
+    expect(again.status).toBe(429);
+    expect(await again.json()).toMatchObject({ error: 'quota_exceeded', quotaResetAt: nextUtcDay(NOW) });
 
-    // the next UTC day starts afresh, and the old record is cleared away
+    // the hourly job clears the record away once the day is over, and the next UTC day starts afresh
     const tomorrow = NOW + 86_400_000;
-    await handle(req('DELETE', '/api/account', undefined, { Authorization: `Bearer ${a.token}` }), env, tomorrow);
+    await housekeeping(env.DB, nextUtcDay(NOW) - 1);
+    expect(env.DB.raw.prepare('SELECT day FROM spent').all()).toEqual([{ day: '2026-12-06' }]);
+    await housekeeping(env.DB, nextUtcDay(NOW));
+    expect(count(env, 'spent')).toBe(0);
     a = await signIn(env, '1234567890', tomorrow + 1000);
+    expect(Number(userRow(env).quota_used)).toBe(2);
     expect((await sync(env, a.token, null, entries(1000), tomorrow + 2000)).body.deferred).toBeUndefined();
-    expect(env.DB.raw.prepare('SELECT day FROM spent').all()).toEqual([{ day: '2026-12-07' }]);
-    await signIn(env, 'someone-else', tomorrow + 86_400_000);
-    expect(env.DB.raw.prepare('SELECT count(*) AS n FROM spent').get()).toEqual({ n: 0 });
+  });
+
+  it('deleting the account and creating it again in a loop stops within the write budget', async () => {
+    const env = makeEnv();
+    const t = Math.floor(NOW / 1000);
+    const credential = await jwt(idClaims({ iat: t - 10, exp: t + 3600 }));
+    const before = totalChanges(env);
+    let cycles = 0;
+    for (;;) {
+      const res = await handle(req('POST', '/api/auth/google', { credential }), env, NOW);
+      if (res.status !== 200) {
+        expect(res.status).toBe(429);
+        expect(await res.json()).toMatchObject({ error: 'quota_exceeded', quotaResetAt: nextUtcDay(NOW) });
+        break;
+      }
+      const { token } = (await res.json()) as { token: string };
+      expect((await handle(req('DELETE', '/api/account', undefined, { Authorization: `Bearer ${token}` }), env, NOW)).status).toBe(200);
+      if (++cycles > DAILY_WRITE_LIMIT) throw new Error('never refused');
+    }
+    // each cycle is charged what it writes, index entries included: 2 to create, 6 to delete
+    expect(cycles).toBe(Math.floor((DAILY_WRITE_LIMIT - 2) / 8) + 1);
+    expect(totalChanges(env) - before).toBeLessThanOrEqual(DAILY_WRITE_LIMIT);
+    // a refused sign-in writes nothing
+    const refused = totalChanges(env);
+    expect((await handle(req('POST', '/api/auth/google', { credential }), env, NOW)).status).toBe(429);
+    expect(totalChanges(env)).toBe(refused);
+    // the next UTC day it can be created again
+    await signIn(env, '1234567890', nextUtcDay(NOW) + 1000);
+  });
+
+  it('an account created again the same day can always sign out', async () => {
+    const env = makeEnv();
+    const tag = await accountTag('1234567890', SECRET);
+    const logout = (token: string) => handle(req('POST', '/api/logout', undefined, { Authorization: `Bearer ${token}` }), env, NOW);
+    // what was spent before the deletion leaves exactly room for creating it again
+    env.DB.raw.prepare("INSERT INTO spent (id, day, quota_used, read_used) VALUES (?, '2026-12-06', ?, 0)").run(tag, DAILY_WRITE_LIMIT - 2);
+    const a = await signIn(env);
+    expect(Number(userRow(env).quota_used)).toBe(DAILY_WRITE_LIMIT);
+    expect((await logout(a.token)).status).toBe(200);
+    // one row more and it is not created at all (so there is no session to end)
+    env.DB.raw.prepare('DELETE FROM users').run();
+    env.DB.raw.prepare('UPDATE spent SET quota_used = ?').run(DAILY_WRITE_LIMIT - 1);
+    const t = Math.floor(NOW / 1000);
+    const res = await handle(req('POST', '/api/auth/google', { credential: await jwt(idClaims({ iat: t - 10, exp: t + 3600 })) }), env, NOW);
+    expect(res.status).toBe(429);
+    expect(count(env, 'users')).toBe(0);
+  });
+
+  it('a large account is gone for every device at once; the hourly job removes the rest of its entries', async () => {
+    const env = makeEnv();
+    const day = 86_400_000;
+    let a = await signIn(env, 'big', NOW - 2 * day);
+    const entries = (n: number, from: number, at: number) => Array.from({ length: n }, (_, i) => [`n:${dayKey(Date.UTC(2020, 0, 1), from + i)}`, 3, at]);
+    // stored on earlier days (a day's budget fits about 5,000 new entries)
+    for (let i = 0; i < 4; i++) {
+      const at = NOW - (i < 2 ? 2 : 1) * day;
+      expect((await sync(env, a.token, null, entries(1000, i * 1000, at), at)).body.deferred).toBeUndefined();
+    }
+    const old = account(env, 'big');
+    expect(count(env, 'kv WHERE sub = ?', old.owner)).toBe(4000);
+    expect(JSON.stringify(env.DB.raw.prepare('SELECT * FROM kv LIMIT 5').all())).not.toContain('big');
+
+    expect((await handle(req('DELETE', '/api/account', undefined, { Authorization: `Bearer ${a.token}` }), env, NOW)).status).toBe(200);
+    expect((await sync(env, a.token, null, [])).status).toBe(401);
+    expect(count(env, 'kv WHERE sub = ?', old.owner)).toBe(4000 - DELETE_AT_ONCE);
+    expect(env.DB.raw.prepare('SELECT owner, since FROM purge').all()).toEqual([{ owner: old.owner, since: NOW }]);
+
+    // created again right away: an empty account under a new owner
+    a = await signIn(env, 'big', NOW + 1000);
+    const fresh = account(env, 'big');
+    expect(fresh.owner).not.toBe(old.owner);
+    expect(Number(userRow(env, 'big').quota_used)).toBe(2 * DELETE_AT_ONCE + 6 + 2);
+    expect((await sync(env, a.token, null, [], NOW + 1000)).body.changes).toEqual([]);
+    await sync(env, a.token, null, [['n:2020-01-01', 5, NOW + 2000]], NOW + 2000);
+
+    // each run removes PURGE_PER_RUN entries (oldest deletion first), then the purge row; the new account is untouched
+    const runs: number[] = [];
+    for (let run = 1; run <= 5; run++) runs.push(await housekeeping(env.DB, NOW + run * 3_600_000));
+    expect(runs).toEqual([PURGE_PER_RUN, PURGE_PER_RUN, PURGE_PER_RUN, 0, 0]);
+    expect(count(env, 'kv WHERE sub = ?', old.owner)).toBe(0);
+    expect(count(env, 'purge')).toBe(0);
+    expect((await sync(env, a.token, null, [], NOW + 5 * 3_600_000)).body.changes).toEqual([['n:2020-01-01', 5, NOW + 2000]]);
+  });
+
+  it('the hourly job also drops usage records of past days and sign-outs whose tokens have all expired', async () => {
+    const env = makeEnv();
+    const s = Math.floor(NOW / 1000);
+    env.DB.raw.exec(`INSERT INTO spent (id, day, quota_used, read_used) VALUES ('old', '2026-12-05', 1, 1), ('today', '2026-12-06', 1, 1)`);
+    env.DB.raw.exec(`INSERT INTO revoked (sid, exp) VALUES ('expired', ${s - 1}), ('live', ${s + 60})`);
+    const waiting: Promise<unknown>[] = [];
+    vi.setSystemTime(NOW);
+    worker.scheduled({}, env, { waitUntil: (p) => void waiting.push(p) });
+    vi.useRealTimers();
+    await Promise.all(waiting);
+    expect(env.DB.raw.prepare('SELECT id FROM spent').all()).toEqual([{ id: 'today' }]);
+    expect(env.DB.raw.prepare('SELECT sid FROM revoked').all()).toEqual([{ sid: 'live' }]);
   });
 
   it('requests refused over the write budget still pay for what they read (older apps included)', async () => {
@@ -680,27 +800,27 @@ describe('API', () => {
   it('counts stored keys and bytes, and charges writes, by what a batch really changes (requests that overlap)', async () => {
     const env = makeEnv();
     await signIn(env);
-    const gen = userRow(env).gen as number;
+    const acct = account(env);
     const actual = () => env.DB.raw.prepare('SELECT count(*) AS n, coalesce(sum(length(CAST(k AS BLOB)) + length(CAST(v AS BLOB))), 0) AS bytes FROM kv').get() as { n: number; bytes: number };
     const counters = () => ({ n: Number(userRow(env).key_count), bytes: Number(userRow(env).bytes_used) });
     const big = JSON.stringify(Array.from({ length: 1200 }, (_, i) => `x${String(i).padStart(23, '0')}`));
-    expect(await push(env.DB, '1234567890', gen, { rows: [['o', big, NOW]], reads: 0 }, NOW)).not.toBeNull();
+    expect(await push(env.DB, acct, { rows: [['o', big, NOW]], reads: 0 }, NOW)).not.toBeNull();
     // ten requests each planned against the 32 kB order and shrink it: only the newest one wins
-    for (let i = 1; i <= 10; i++) await push(env.DB, '1234567890', gen, { rows: [['o', `["x${i}"]`, NOW + i]], reads: 0 }, NOW);
+    for (let i = 1; i <= 10; i++) await push(env.DB, acct, { rows: [['o', `["x${i}"]`, NOW + i]], reads: 0 }, NOW);
     expect(counters()).toEqual(actual());
     // two requests carrying the same 1000 new keys: the second writes, and is charged for, nothing but the account row
     const rows: [string, string, number][] = Array.from({ length: 1000 }, (_, i) => [`n:${dayKey(Date.UTC(2020, 0, 1), i)}`, '3', NOW]);
-    expect(await push(env.DB, '1234567890', gen, { rows, reads: 0 }, NOW)).not.toBeNull();
+    expect(await push(env.DB, acct, { rows, reads: 0 }, NOW)).not.toBeNull();
     const quota = Number(userRow(env).quota_used);
     const written = totalChanges(env);
-    expect(await push(env.DB, '1234567890', gen, { rows, reads: 0 }, NOW)).not.toBeNull();
+    expect(await push(env.DB, acct, { rows, reads: 0 }, NOW)).not.toBeNull();
     expect(Number(userRow(env).quota_used) - quota).toBe(1);
     expect(totalChanges(env) - written).toBe(1);
     expect(counters()).toEqual(actual());
     expect(counters().n).toBe(1001);
     // the caps are checked against the true numbers
     env.DB.raw.prepare('UPDATE users SET bytes_used = ?').run(MAX_BYTES - actual().bytes + actual().bytes - 10);
-    expect(await push(env.DB, '1234567890', gen, { rows: [['i:new', '{"t":"0123456789"}', NOW]], reads: 0 }, NOW)).toBeNull();
+    expect(await push(env.DB, acct, { rows: [['i:new', '{"t":"0123456789"}', NOW]], reads: 0 }, NOW)).toBeNull();
   });
 
   it('bookkeeping past the write budget is one row per request that read something', async () => {
@@ -723,7 +843,9 @@ describe('API', () => {
       ok++;
     }
     expect(ok).toBe(30);
-    expect(Number(userRow(env).quota_used)).toBe(DAILY_WRITE_LIMIT + 30);
+    // not counted in the write budget: it never takes the room kept for signing out
+    expect(Number(userRow(env).quota_used)).toBe(DAILY_WRITE_LIMIT);
+    expect((await handle(req('POST', '/api/logout', undefined, { Authorization: `Bearer ${a.token}` }), env, NOW)).status).toBe(200);
     expect(MAX_BOOKKEEPING_WRITES).toBe(Math.ceil(DAILY_READ_LIMIT / (READ_CHARGE_MIN + 2)));
   });
 
@@ -755,11 +877,15 @@ describe('API', () => {
     const other = await signIn(env, 'user-b');
     await sync(env, a.token, null, [['c:2026-12-06:d01', 1, NOW]]);
     await sync(env, other.token, null, [['c:2026-12-06:d01', 1, NOW]]);
+    const { owner } = account(env, 'user-a');
+    expect(count(env, 'kv WHERE sub = ?', owner)).toBe(1);
 
     const res = await handle(req('DELETE', '/api/account', undefined, { Authorization: `Bearer ${a.token}` }), env, NOW);
     expect(res.status).toBe(200);
-    expect(env.DB.raw.prepare("SELECT count(*) AS n FROM kv WHERE sub = 'user-a'").get()).toEqual(expect.objectContaining({ n: 0 }));
-    expect(env.DB.raw.prepare("SELECT count(*) AS n FROM users WHERE sub = 'user-a'").get()).toEqual(expect.objectContaining({ n: 0 }));
+    // a small account is removed at once: nothing is left for the hourly job
+    expect(count(env, 'kv WHERE sub = ?', owner)).toBe(0);
+    expect(count(env, 'purge')).toBe(0);
+    expect(count(env, "users WHERE sub = 'user-a'")).toBe(0);
     expect((await sync(env, a.token, null, [])).status).toBe(401);
     // other accounts are untouched
     expect((await sync(env, other.token, null, [])).body.changes).toHaveLength(1);
@@ -768,6 +894,30 @@ describe('API', () => {
     const again = await signIn(env, 'user-a', NOW + 1000);
     expect((await sync(env, again.token, null, [], NOW + 1000)).body.changes).toEqual([]);
     expect((await sync(env, a.token, null, [], NOW + 1000)).status).toBe(401);
+  });
+});
+
+describe('migrations', () => {
+  it('0004 moves the entries of existing accounts under a random owner id', () => {
+    const dir = new URL('../migrations/', import.meta.url);
+    const files = readdirSync(dir).filter((f) => f.endsWith('.sql')).sort();
+    expect(files[3]).toBe('0004_owner_purge.sql');
+    const db = new DatabaseSync(':memory:');
+    for (const f of files.slice(0, 3)) db.exec(readFileSync(new URL(f, dir), 'utf8'));
+    db.exec(`INSERT INTO users (sub, gen, created_at, updated_at, key_count) VALUES ('sub-a', 1, 1, 1, 2), ('sub-b', 2, 2, 2, 1)`);
+    db.exec(`INSERT INTO kv (sub, k, v, u, rev) VALUES ('sub-a', 'o', '[]', 1, 1), ('sub-a', 'n:2026-12-06', '3', 1, 1), ('sub-b', 'o', '[]', 1, 1), ('gone', 'o', '[]', 1, 1)`);
+    for (const f of files.slice(3)) db.exec(readFileSync(new URL(f, dir), 'utf8'));
+    const users = db.prepare('SELECT sub, owner FROM users ORDER BY sub').all() as { sub: string; owner: string }[];
+    expect(users.map((u) => u.owner)).toEqual([expect.stringMatching(/^[0-9a-f]{32}$/), expect.stringMatching(/^[0-9a-f]{32}$/)]);
+    expect(users[0]!.owner).not.toBe(users[1]!.owner);
+    const rows = db.prepare('SELECT sub, k FROM kv ORDER BY sub, k').all() as { sub: string; k: string }[];
+    expect(rows).toEqual(
+      [
+        { sub: users[0]!.owner, k: 'n:2026-12-06' },
+        { sub: users[0]!.owner, k: 'o' },
+        { sub: users[1]!.owner, k: 'o' },
+      ].sort((x, y) => (x.sub + x.k < y.sub + y.k ? -1 : 1)),
+    );
   });
 });
 

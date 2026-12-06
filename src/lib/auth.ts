@@ -121,6 +121,8 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     public code: string,
+    /** a daily budget refused the request: when it resets (ms, server clock) */
+    public resetAt?: number,
   ) {
     super(`${status} ${code}`);
   }
@@ -185,9 +187,9 @@ export async function exchangeCredential(credential: string): Promise<Session> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ credential }),
   });
-  const body = (await res.json().catch(() => ({}))) as Partial<Session> & { error?: string };
+  const body = (await res.json().catch(() => ({}))) as Partial<Session> & { error?: string; quotaResetAt?: unknown };
   if (!res.ok || typeof body.token !== 'string' || typeof body.exp !== 'number' || typeof body.sub !== 'string' || !body.user) {
-    throw new ApiError(res.status, body.error ?? 'bad_response');
+    throw new ApiError(res.status, body.error ?? 'bad_response', typeof body.quotaResetAt === 'number' ? body.quotaResetAt : undefined);
   }
   return {
     token: body.token,

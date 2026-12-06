@@ -27,7 +27,7 @@ afterEach(() => {
 });
 
 async function load() {
-  const [{ Store, STORAGE_KEY }, { SyncEngine }, model, { DICTS }, { API_BASE, PREF_SYNC, PREF_REVOKE }, db, worker, session, d1, auth] = await Promise.all([
+  const [{ Store, STORAGE_KEY }, { SyncEngine }, model, { DICTS }, { API_BASE, PREF_SYNC, PREF_REVOKE, PREF_SESSION }, db, worker, session, d1, auth, storage] = await Promise.all([
     import('../../src/lib/store'),
     import('../../src/lib/sync'),
     import('../../src/lib/model'),
@@ -38,8 +38,9 @@ async function load() {
     import('../../worker/src/session'),
     import('../../worker/test/d1'),
     import('../../src/lib/auth'),
+    import('../../src/lib/storage'),
   ]);
-  return { Store, STORAGE_KEY, SyncEngine, model, DICTS, API_BASE, PREF_SYNC, PREF_REVOKE, db, worker, session, d1, auth };
+  return { Store, STORAGE_KEY, SyncEngine, model, DICTS, API_BASE, PREF_SYNC, PREF_REVOKE, PREF_SESSION, db, worker, session, d1, auth, storage };
 }
 
 const SECRET = 's'.repeat(40);
@@ -83,7 +84,7 @@ describe('pulled changes and the sync cursor', () => {
       if (!url.startsWith(m.API_BASE)) throw new Error(`unexpected fetch ${url}`);
       return m.worker.handle(new Request(url, init), env, Date.now());
     });
-    const gen = await m.db.upsertUser(env.DB, 'u1', 'tag:u1', Date.now());
+    const gen = (await m.db.upsertUser(env.DB, 'u1', 'tag:u1', Date.now()))!;
     const token = await m.session.signSession(m.session.newClaims('u1', gen, Date.now()), SECRET);
     const sess = { token, exp: Date.now() + 30 * DAY, sub: 'u1', user: { name: 'T' } };
     const fromPhone = (changes: unknown[]) =>
@@ -117,6 +118,103 @@ describe('pulled changes and the sync cursor', () => {
     dev = boot();
     await dev.engine.syncNow();
     expect(dev.store.get('i:d01')).toEqual({ t: 'renamed on the phone' });
+  });
+});
+
+describe('a device whose storage is full', () => {
+  it('pulled data it cannot save moves the cursor in this tab only: on disk the cursor stays with the data', async () => {
+    const m = await load();
+    const SECRET = 's'.repeat(40);
+    const env = { DB: m.d1.createTestD1(), SESSION_SECRET: SECRET, GOOGLE_CLIENT_ID: 'x', ALLOWED_ORIGINS: '' };
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!url.startsWith(m.API_BASE)) throw new Error(`unexpected fetch ${url}`);
+      return m.worker.handle(new Request(url, init), env, Date.now());
+    });
+    let full = false;
+    const setItem = mem.setItem.bind(mem);
+    mem.setItem = (k: string, v: string) => {
+      if (full && k === m.STORAGE_KEY) throw new DOMException('quota', 'QuotaExceededError');
+      setItem(k, v);
+    };
+    const gen = (await m.db.upsertUser(env.DB, 'u1', 'tag:u1', Date.now()))!;
+    const token = await m.session.signSession(m.session.newClaims('u1', gen, Date.now()), SECRET);
+    const sess = { token, exp: Date.now() + 30 * DAY, sub: 'u1', user: { name: 'T' } };
+    const fromPhone = (changes: unknown[]) =>
+      m.worker.handle(
+        new Request(`${m.API_BASE}/api/sync`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ v: 2, cursor: null, changes }),
+        }),
+        env,
+        Date.now(),
+      );
+    const boot = () => {
+      const store = new m.Store(mem);
+      store.load();
+      m.model.seedDefaults(store);
+      const engine = new m.SyncEngine(store, { getSession: () => sess, onSession: () => {}, onUnauthorized: () => {} });
+      engine.start(sess);
+      return { store, engine };
+    };
+    const onDisk = () => JSON.parse(mem.getItem(m.PREF_SYNC)!) as { cursor: [number, string] };
+    const inTab = (engine: object) => (engine as { persisted: { cursor: [number, string] } }).persisted.cursor;
+
+    let dev = boot();
+    await dev.engine.syncNow();
+    vi.advanceTimersByTime(250);
+    await fromPhone([['i:d01', { t: 'renamed on the phone' }, Date.now() + 1]]);
+    full = true;
+    const before = onDisk().cursor;
+    await dev.engine.syncNow();
+    expect(dev.store.get('i:d01')).toEqual({ t: 'renamed on the phone' });
+    expect(onDisk().cursor).toEqual(before);
+    expect(inTab(dev.engine)).not.toEqual(before);
+    expect(mem.getItem(m.STORAGE_KEY)).not.toContain('renamed on the phone');
+
+    // a reload pulls it again from the cursor on disk
+    dev = boot();
+    await dev.engine.syncNow();
+    expect(dev.store.get('i:d01')).toEqual({ t: 'renamed on the phone' });
+    // with room again, the data is saved first, then the cursor that says the device has it
+    full = false;
+    await fromPhone([['i:d02', { t: 'more from the phone' }, Date.now() + 2]]);
+    await dev.engine.syncNow();
+    expect(mem.getItem(m.STORAGE_KEY)).toContain('renamed on the phone');
+    expect(onDisk().cursor).toEqual(inTab(dev.engine));
+  });
+
+  it('storage that is already full when the app starts is still read, and saving says it failed', async () => {
+    mem.setItem('nirvana:v1:kv', JSON.stringify({ v: 1, e: [['i:d01', { t: 'saved earlier' }, REAL - DAY, 0]] }));
+    mem.setItem('nirvana:session', JSON.stringify({ token: 'v1.a.b', exp: REAL + DAY, sub: 'u1', user: { name: 'T' } }));
+    mem.setItem = () => {
+      throw new DOMException('quota', 'QuotaExceededError');
+    };
+    const m = await load();
+    expect(m.storage.storage).toBe(mem);
+    expect(m.PREF_SESSION).toBe('nirvana:session');
+    expect(m.STORAGE_KEY).toBe('nirvana:v1:kv');
+    expect(m.auth.loadSession()?.sub).toBe('u1');
+    const store = new m.Store(m.storage.storage);
+    const errors: unknown[] = [];
+    store.onError = (e) => errors.push(e);
+    store.load();
+    expect(store.get('i:d01')).toEqual({ t: 'saved earlier' });
+    store.set('i:d01', { t: 'changed' });
+    expect(store.flush()).toBe(false);
+    expect(store.pendingSave).toBe(true);
+    expect(errors).toHaveLength(1);
+  });
+
+  it('storage that cannot be used at all (blocked) leaves the app in memory', async () => {
+    vi.stubGlobal('localStorage', {
+      getItem() {
+        throw new DOMException('blocked', 'SecurityError');
+      },
+    });
+    const m = await load();
+    expect(m.storage.storage).toBeNull();
   });
 });
 
@@ -172,13 +270,37 @@ describe('two tabs', () => {
 });
 
 describe('sync state saved by an older version of the app', () => {
+  it('has no epoch: what this device synced to a deleted copy is sent to the re-created one', async () => {
+    const m = await load();
+    const { env } = server(m);
+    const gen = (await m.db.upsertUser(env.DB, 'u1', 'tag:u1', Date.now()))!;
+    const token = await m.session.signSession(m.session.newClaims('u1', gen, Date.now()), SECRET);
+    const { owner } = env.DB.raw.prepare('SELECT owner FROM users WHERE sub = ?').get('u1') as { owner: string };
+    // the re-created copy is already at rev 3, the old cursor of this device was at 500
+    for (let i = 0; i < 3; i++) await m.db.push(env.DB, { sub: 'u1', gen, owner }, { rows: [[`c:2026-12-0${i + 1}:d01`, '1', Date.now()]], reads: 0 }, Date.now());
+    mem.setItem(m.PREF_SYNC, JSON.stringify({ sub: 'u1', cursor: [500, 'o'], lastSync: Date.now() - DAY }));
+    // synced to the deleted copy long ago, so not pending any more
+    mem.setItem(m.STORAGE_KEY, JSON.stringify({ v: 1, e: [['i:d01', { t: 'mine' }, Date.now() - 10 * DAY, 0]] }));
+    const store = new m.Store(mem);
+    store.load();
+    expect(store.hasDirty()).toBe(false);
+    const sess = { token, exp: Date.now() + 30 * DAY, sub: 'u1', user: { name: 'T' } };
+    const engine = new m.SyncEngine(store, { getSession: () => sess, onSession: () => {}, onUnauthorized: () => {} });
+    engine.start(sess);
+    await engine.syncNow();
+    expect(env.DB.raw.prepare('SELECT v FROM kv WHERE k = ?').get('i:d01')).toEqual({ v: '{"t":"mine"}' });
+    expect(store.get('c:2026-12-01:d01')).toBe(1);
+    expect(store.hasDirty()).toBe(false);
+  });
+
   it('has no epoch: the next sync pulls everything once, so rows of a re-created account are not skipped', async () => {
     const m = await load();
     const { env } = server(m);
-    const gen = await m.db.upsertUser(env.DB, 'u1', 'tag:u1', Date.now());
+    const gen = (await m.db.upsertUser(env.DB, 'u1', 'tag:u1', Date.now()))!;
     const token = await m.session.signSession(m.session.newClaims('u1', gen, Date.now()), SECRET);
     // the account (re-created) has early rows; this device's old cursor is past them
-    for (let i = 0; i < 8; i++) await m.db.push(env.DB, 'u1', gen, { rows: [[`c:2026-12-0${(i % 5) + 1}:d0${i + 1}`, '1', Date.now()]], reads: 0 }, Date.now());
+    const { owner } = env.DB.raw.prepare('SELECT owner FROM users WHERE sub = ?').get('u1') as { owner: string };
+    for (let i = 0; i < 8; i++) await m.db.push(env.DB, { sub: 'u1', gen, owner }, { rows: [[`c:2026-12-0${(i % 5) + 1}:d0${i + 1}`, '1', Date.now()]], reads: 0 }, Date.now());
     mem.setItem(m.PREF_SYNC, JSON.stringify({ sub: 'u1', cursor: [5, 'c:2026-12-05:d05'], lastSync: Date.now() - DAY }));
     const store = new m.Store(mem);
     store.load();
@@ -195,7 +317,7 @@ describe('signing out', () => {
   it('a sign-out the server did not get (offline, rate limited) is sent again until it gets through', async () => {
     const m = await load();
     const { env, state, syncWith } = server(m);
-    const gen = await m.db.upsertUser(env.DB, 'u1', 'tag:u1', Date.now());
+    const gen = (await m.db.upsertUser(env.DB, 'u1', 'tag:u1', Date.now()))!;
     const token = await m.session.signSession(m.session.newClaims('u1', gen, Date.now()), SECRET);
     const exp = Date.now() + 30 * DAY;
 
@@ -217,9 +339,12 @@ describe('signing out', () => {
     const { state } = server(m);
     state.refuse = 'offline';
     expect(await m.auth.revokeSession('v1.x.y', Date.now() + 1000)).toBe(false);
+    expect(JSON.parse(mem.getItem(m.PREF_REVOKE)!)).toHaveLength(1);
     vi.advanceTimersByTime(2000);
-    state.refuse = null;
+    // still unreachable: only the expiry can take it off the list, and nothing is sent for it
+    const sent = vi.spyOn(globalThis, 'fetch');
     await m.auth.retryRevocations();
+    expect(sent).not.toHaveBeenCalled();
     expect(mem.getItem(m.PREF_REVOKE)).toBeNull();
   });
 });

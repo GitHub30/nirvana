@@ -16,18 +16,28 @@ const built = (path) => Object.prototype.hasOwnProperty.call(PRECACHE, path);
 self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
-      // During a deploy the server can already have newer files than this worker: then this version
-      // is not installed (the next one is), rather than installed with copies it would never serve.
-      await Promise.all(
-        Object.keys(PRECACHE).map(async (path) => {
-          const res = await fetch(new Request(path, { cache: 'reload' }));
-          if (!(await storeIfBuilt(path, res))) throw new Error(`${path} is not the file this worker was built with`);
-        }),
+      const stored = await Promise.all(
+        Object.keys(PRECACHE).map(async (path) => storeIfBuilt(path, await fetch(new Request(path, { cache: 'reload' })))),
       );
+      // A file that is not the one this worker was built with: during a deploy the server can already
+      // have newer files, and then this version is not installed (the next one is). But something that
+      // rewrites pages on the way (a filter, an antivirus, a proxy) makes them differ for good: refusing
+      // then would fetch every file again on every page load, so this version is installed without them.
+      if (stored.includes(false) && !(await stillDeployed())) throw new Error('a newer version is being deployed');
       await self.skipWaiting();
     })(),
   );
 });
+
+/** Whether the server still serves this version of the worker. */
+async function stillDeployed() {
+  try {
+    const res = await fetch(new Request(self.location.href, { cache: 'reload' }));
+    return res.ok && (await res.text()).includes(VERSION);
+  } catch {
+    return false;
+  }
+}
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(

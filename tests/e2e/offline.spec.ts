@@ -194,3 +194,32 @@ test('a page that runs another build than the worker that takes over is offered 
   // first visit: the worker installs and takes over, and its build does not have this page's script
   await expect(page.getByText(UPDATE)).toBeVisible();
 });
+
+test('pages rewritten on the way (a filter that injects into every page) do not make every load download everything again', async ({ page, context }) => {
+  await context.route('https://accounts.google.com/**', (route) => route.fulfill({ contentType: 'text/javascript', body: NOOP_GSI }));
+  // what such a filter does to every page it passes on
+  await context.route('**/nirvana/**', async (route) => {
+    const res = await route.fetch();
+    if (!(res.headers()['content-type'] ?? '').includes('text/html')) return route.fulfill({ response: res });
+    return route.fulfill({ response: res, body: (await res.text()).replace('</head>', '<!-- injected on the way --></head>') });
+  });
+  // a page the app never opens by itself: only the worker's install fetches it
+  let installs = 0;
+  context.on('request', (req) => {
+    if (new URL(req.url()).pathname === '/nirvana/zh/') installs++;
+  });
+
+  await page.goto('/nirvana/');
+  await expect.poll(() => page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration('/nirvana/'))?.active)).toBe(true);
+  expect(installs).toBe(1);
+  for (let i = 0; i < 2; i++) {
+    await page.reload();
+    await expect(page.getByRole('checkbox')).toHaveCount(22);
+  }
+  await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
+  expect(installs).toBe(1);
+  // the rewritten pages are not kept (they are not what was built); the app's script is
+  expect(await page.evaluate(async () => !!(await caches.match('/nirvana/zh/')))).toBe(false);
+  const script = await page.evaluate(() => (document.querySelector('script[type=module][src]') as HTMLScriptElement).src);
+  expect(await page.evaluate(async (src) => !!(await caches.match(src)), script)).toBe(true);
+});

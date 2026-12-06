@@ -107,6 +107,8 @@ export interface Dict {
   signInLoading: string;
   signInUnavailable: string;
   signInFailed: string;
+  /** sign-in refused: the account was deleted today and the day's budget is used up ({time}: when it resets) */
+  signInLimited: string;
   /** {name} */
   signedIn: string;
   signOut: string;

@@ -8,6 +8,7 @@ import {
   DAILY_WRITE_LIMIT,
   deleteUser,
   getUser,
+  housekeeping,
   MAX_BYTES,
   MAX_KEYS,
   nextUtcDay,
@@ -44,6 +45,7 @@ import type { Env } from './types';
  *   POST   /api/logout                                    → {ok}
  *   DELETE /api/account                                   → {ok}
  *   GET    /api/health                                    → {ok}
+ *   (hourly) scheduled                                    removes what deleted accounts left (see housekeeping)
  *
  * Sync: the device pushes its pending changes and pulls everything written after its cursor.
  *   rejected  keys the server refuses (invalid, or dated too far ahead)
@@ -177,6 +179,8 @@ async function handleAuth(req: Request, env: Env, nowMs: number): Promise<Respon
   // one Google credential stays valid for an hour: replaying it must not mint sessions without limit
   await rateLimit(env, `auth-sub:${profile.sub}`);
   const gen = await upsertUser(env.DB, profile.sub, await accountTag(profile.sub, env.SESSION_SECRET), nowMs);
+  // the account was deleted today and its write budget is used up: it can be created again tomorrow
+  if (gen === null) throw quotaExceeded(nowMs);
   const claims = newClaims(profile.sub, gen, nowMs);
   return json({
     token: await signSession(claims, env.SESSION_SECRET),
@@ -245,7 +249,7 @@ async function handleSync(req: Request, env: Env, nowMs: number): Promise<Respon
     return quotaExceeded(nowMs);
   };
   if (incoming.size) {
-    const current = await currentRows(env.DB, claims.sub, [...incoming.keys()]);
+    const current = await currentRows(env.DB, user.owner, [...incoming.keys()]);
     reads += READ_CHARGE_MIN + 2 * incoming.size;
     const budget = DAILY_WRITE_LIMIT - usedToday(user.quota_day, user.quota_used, today);
     const rows: Row[] = [];
@@ -275,7 +279,7 @@ async function handleSync(req: Request, env: Env, nowMs: number): Promise<Respon
     }
     if (legacy && deferred.length) throw await overBudget();
     if (rows.length) {
-      const rev = await push(env.DB, claims.sub, user.gen, { rows, reads }, nowMs);
+      const rev = await push(env.DB, { sub: claims.sub, gen: user.gen, owner: user.owner }, { rows, reads }, nowMs);
       if (rev === null) {
         // the budget or the storage ran out meanwhile (another device of the account pushed at the same time)
         if (legacy) throw await overBudget();
@@ -287,7 +291,7 @@ async function handleSync(req: Request, env: Env, nowMs: number): Promise<Respon
     }
   }
 
-  const { rows: newer, more } = await pull(env.DB, claims.sub, cursor, written?.rev);
+  const { rows: newer, more } = await pull(env.DB, user.owner, cursor, written?.rev);
   if (newer.length) reads += READ_CHARGE_MIN + 2 * newer.length;
   if (reads) await chargeReads(env.DB, claims.sub, reads, nowMs);
   const out: Change[] = [];
@@ -338,8 +342,8 @@ async function handleLogout(req: Request, env: Env, nowMs: number): Promise<Resp
 async function handleDelete(req: Request, env: Env, nowMs: number): Promise<Response> {
   const claims = await authenticate(req, env, nowMs);
   await rateLimit(env, `sync:${claims.sub}`);
-  await authorize(env, claims);
-  await deleteUser(env.DB, claims.sub, await accountTag(claims.sub, env.SESSION_SECRET), nowMs);
+  const user = await authorize(env, claims);
+  await deleteUser(env.DB, { sub: claims.sub, gen: user.gen, owner: user.owner }, await accountTag(claims.sub, env.SESSION_SECRET), nowMs);
   return json({ ok: true });
 }
 
@@ -379,5 +383,9 @@ export async function handle(req: Request, env: Env, nowMs = Date.now()): Promis
 export default {
   fetch(req: Request, env: Env): Promise<Response> {
     return handle(req, env);
+  },
+  // the hourly Cron Trigger (wrangler.toml)
+  scheduled(_controller: unknown, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }): void {
+    ctx.waitUntil(housekeeping(env.DB, Date.now()));
   },
 };

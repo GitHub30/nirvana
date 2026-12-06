@@ -24,5 +24,9 @@ name = "RATE_LIMITER"
 namespace_id = "7301"
 simple = { limit = 60, period = 60 }
 
+# hourly: removes what deleted accounts left, old usage records and expired sign-outs (see housekeeping)
+[triggers]
+crons = ["17 * * * *"]
+
 [observability]
 enabled = true
