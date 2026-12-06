@@ -4,13 +4,14 @@ import type { Session } from '../../src/lib/auth';
 import { API_BASE } from '../../src/lib/config';
 import { encodeValue, incomingWins, isValidEntry, type KvValue } from '../../src/lib/kv';
 import { addItem, buildModel, DEFAULT_IDS, moveItem, seedDefaults, toggleCheck } from '../../src/lib/model';
-import { Store } from '../../src/lib/store';
+import { STORAGE_KEY, Store } from '../../src/lib/store';
 import { SyncEngine } from '../../src/lib/sync';
-import { DAILY_READ_LIMIT, upsertUser } from '../../worker/src/db';
+import { DAILY_READ_LIMIT, MAX_KEYS, upsertUser } from '../../worker/src/db';
 import { handle } from '../../worker/src/index';
 import { newClaims, signSession } from '../../worker/src/session';
 import type { Env } from '../../worker/src/types';
 import { createTestD1 } from '../../worker/test/d1';
+import { MemoryStorage } from './memory-storage';
 
 /**
  * Sync edge cases found in review: wrong device clocks, deleted and re-created accounts,
@@ -57,12 +58,15 @@ async function sessionFor(sub: string, gen: number): Promise<Session> {
   return { token: await signSession(newClaims(sub, gen, serverNow), SECRET), exp: serverNow + 30 * DAY, sub, user: { name: 'T' } };
 }
 
-function device(sub: string) {
-  const store = new Store(null);
+/** A device: its own localStorage (as in the browser: saving merges what is on disk first). */
+function device(sub: string, disk = new MemoryStorage()) {
+  const store = new Store(disk);
+  store.load();
   seedDefaults(store);
   let current: Session | null = null;
   const d = {
     store,
+    disk,
     unauthorized: 0,
     engine: null as unknown as SyncEngine,
     get session() {
@@ -109,7 +113,7 @@ async function deleteCloud(token: string): Promise<void> {
 
 describe('device clocks', () => {
   it('edits made on a device whose clock runs days fast still reach the other devices', async () => {
-    const gen = await upsertUser(env.DB, 'u1', serverNow);
+    const gen = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
     const a = device('u1');
     const b = device('u1');
     a.signIn(await sessionFor('u1', gen));
@@ -120,9 +124,15 @@ describe('device clocks', () => {
     vi.setSystemTime(REAL + 2 * DAY); // A's clock is two days fast
     toggleCheck(a.store, a.model(), TODAY, 'd01', true, TODAY);
     const id = addItem(a.store, a.model(), 'new habit', TODAY)!;
+    vi.advanceTimersByTime(250); // saved to disk with the fast stamps, before the sync (as in the app)
+    const sent = requests.length;
     await a.sync();
+    expect(requests.length - sent).toBeLessThanOrEqual(3);
     expect(a.store.hasDirty()).toBe(false);
     for (const [, , u] of a.store.exportAll()) expect(u).toBeLessThanOrEqual(REAL + 60_000); // re-stamped with server time
+    const reloaded = new Store(a.disk);
+    reloaded.load();
+    for (const [, , u] of reloaded.exportAll()) expect(u).toBeLessThanOrEqual(REAL + 60_000); // on disk too
     await b.sync();
     expect(b.checked(TODAY, 'd01')).toBe(true);
     expect(b.model().items.some((i) => i.id === id)).toBe(true);
@@ -146,7 +156,7 @@ describe('device clocks', () => {
   });
 
   it('a backup with entries dated ahead of the server is re-stamped and synced', async () => {
-    const gen = await upsertUser(env.DB, 'u1', serverNow);
+    const gen = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
     const a = device('u1');
     const b = device('u1');
     a.signIn(await sessionFor('u1', gen));
@@ -160,8 +170,16 @@ describe('device clocks', () => {
       ],
       { markDirty: true },
     );
+    vi.advanceTimersByTime(250); // the import is saved before the sync starts
+    const sent = requests.length;
     await a.sync();
+    expect(requests.length - sent).toBeLessThanOrEqual(3);
     expect(a.store.hasDirty()).toBe(false);
+    expect(stamp(a.store, 'i:d01')).toBeLessThanOrEqual(serverNow + 60_000);
+    const reloaded = new Store(a.disk);
+    reloaded.load();
+    expect(stamp(reloaded, 'i:d01')).toBeLessThanOrEqual(serverNow + 60_000);
+    expect(reloaded.hasDirty()).toBe(false);
     await b.sync();
     expect(b.checked('2026-12-05', 'd02')).toBe(true);
     expect(b.store.get('i:d01')).toEqual({ t: 'from the import' });
@@ -173,7 +191,7 @@ describe('device clocks', () => {
   });
 
   it('a device whose clock is years behind keeps what it pulls and stamps its edits with server time', async () => {
-    const gen = await upsertUser(env.DB, 'u1', serverNow);
+    const gen = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
     const other = device('u1');
     other.signIn(await sessionFor('u1', gen));
     other.store.set('i:d02', { t: 'edited elsewhere' });
@@ -194,7 +212,7 @@ describe('device clocks', () => {
 
 describe('a deleted and re-created cloud copy', () => {
   it('a device that synced with the deleted copy starts over and receives everything', async () => {
-    const gen = await upsertUser(env.DB, 'u1', serverNow);
+    const gen = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
     const a = device('u1');
     const b = device('u1');
     a.signIn(await sessionFor('u1', gen));
@@ -217,7 +235,7 @@ describe('a deleted and re-created cloud copy', () => {
     // both sign in again: the account is created anew, with a new rev counter
     serverNow += 1000;
     vi.setSystemTime(serverNow);
-    const gen2 = await upsertUser(env.DB, 'u1', serverNow);
+    const gen2 = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
     a.signIn(await sessionFor('u1', gen2));
     await a.sync();
     const id = addItem(a.store, a.model(), 'after signing in again', TODAY)!;
@@ -234,7 +252,7 @@ describe('a deleted and re-created cloud copy', () => {
 
 describe('responses that arrive after the user moved on', () => {
   it('are dropped after "delete cloud data", so everything is uploaded to the new copy', async () => {
-    const gen = await upsertUser(env.DB, 'u1', serverNow);
+    const gen = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
     const a = device('u1');
     a.signIn(await sessionFor('u1', gen));
     await a.sync();
@@ -256,7 +274,7 @@ describe('responses that arrive after the user moved on', () => {
 
     serverNow += 1000;
     vi.setSystemTime(serverNow);
-    const gen2 = await upsertUser(env.DB, 'u1', serverNow);
+    const gen2 = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
     a.signIn(await sessionFor('u1', gen2));
     await a.sync();
     const c = device('u1');
@@ -266,8 +284,8 @@ describe('responses that arrive after the user moved on', () => {
   });
 
   it('are dropped after switching accounts: nothing of the old account’s sync leaks into the new one', async () => {
-    const genX = await upsertUser(env.DB, 'X', serverNow);
-    const genY = await upsertUser(env.DB, 'Y', serverNow);
+    const genX = await upsertUser(env.DB, 'X', 'tag:X', serverNow);
+    const genY = await upsertUser(env.DB, 'Y', 'tag:Y', serverNow);
     const y = device('Y');
     y.signIn(await sessionFor('Y', genY));
     for (let i = 0; i < 3; i++) {
@@ -304,9 +322,142 @@ describe('responses that arrive after the user moved on', () => {
   });
 });
 
+describe('a device that saves to disk', () => {
+  it('one edit is one request, and it ends up synced on disk too', async () => {
+    const gen = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
+    const a = device('u1');
+    a.signIn(await sessionFor('u1', gen));
+    await a.sync();
+    toggleCheck(a.store, a.model(), TODAY, 'd01', true, TODAY);
+    vi.advanceTimersByTime(250); // saved with its pending flag, then the app syncs
+    const before = requests.length;
+    await a.sync();
+    expect(requests.length - before).toBe(1);
+    expect(a.store.hasDirty()).toBe(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(requests.length - before).toBe(1); // nothing scheduled itself again
+    const reloaded = new Store(a.disk);
+    reloaded.load();
+    expect(reloaded.hasDirty()).toBe(false);
+  });
+
+  it('pulled changes that could not be saved are pulled again: the cursor stays where it was', async () => {
+    class Full extends MemoryStorage {
+      full = false;
+      override setItem(key: string, value: string): void {
+        if (this.full && key === STORAGE_KEY) throw new DOMException('quota', 'QuotaExceededError');
+        super.setItem(key, value);
+      }
+    }
+    const gen = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
+    const disk = new Full();
+    const a = device('u1', disk);
+    const phone = device('u1');
+    a.signIn(await sessionFor('u1', gen));
+    phone.signIn(await sessionFor('u1', gen));
+    await a.sync();
+    await phone.sync();
+    vi.advanceTimersByTime(250);
+    phone.store.set('i:d01', { t: 'renamed on the phone' });
+    await phone.sync();
+
+    disk.full = true;
+    const cursor = a.persisted()!.cursor;
+    await a.sync();
+    expect(a.engine.state.status).toBe('error');
+    expect(a.persisted()!.cursor).toEqual(cursor);
+
+    disk.full = false;
+    await a.engine.syncNow({ force: true });
+    expect(a.engine.state.status).toBe('idle');
+    const reloaded = new Store(disk);
+    reloaded.load();
+    expect(reloaded.get('i:d01')).toEqual({ t: 'renamed on the phone' });
+  });
+
+  it('a response handled late (a page frozen in the background) does not change the clock', async () => {
+    const gen = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
+    const phone = device('u1');
+    const laptop = device('u1');
+    phone.signIn(await sessionFor('u1', gen));
+    laptop.signIn(await sessionFor('u1', gen));
+    await phone.sync();
+    await laptop.sync();
+
+    phone.store.set('i:d01', { t: 'phone' });
+    let release!: () => void;
+    hold = new Promise((r) => (release = r));
+    const inFlight = phone.engine.syncNow({ keepalive: true }); // answered at once, handled 2 hours later
+    await vi.waitFor(() => expect(requests.length).toBeGreaterThan(0));
+    hold = null;
+    serverNow = REAL + 90 * 60_000;
+    vi.setSystemTime(serverNow);
+    laptop.store.set('i:d02', { t: 'laptop at +1.5 h' });
+    await laptop.sync();
+    serverNow = REAL + 2 * 3_600_000;
+    vi.setSystemTime(serverNow);
+    release();
+    await inFlight;
+    expect(phone.store.now()).toBe(Date.now());
+    phone.store.set('i:d02', { t: 'phone at +2 h' });
+    await phone.sync();
+    await laptop.sync();
+    expect(laptop.store.get('i:d02')).toEqual({ t: 'phone at +2 h' });
+    expect(phone.store.get('i:d02')).toEqual({ t: 'phone at +2 h' });
+  });
+
+  it('never resends the same versions in a loop, whatever keeps them pending', async () => {
+    const gen = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
+    const a = device('u1');
+    a.signIn(await sessionFor('u1', gen));
+    await a.sync();
+    a.store.markClean = () => {}; // a fault that keeps every entry pending
+    toggleCheck(a.store, a.model(), TODAY, 'd01', true, TODAY);
+    const before = requests.length;
+    await a.sync();
+    expect(requests.length - before).toBe(1);
+    expect(a.engine.state.status).toBe('error');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(requests.length - before).toBe(1); // and it backs off
+  });
+
+  it('what the full cloud storage cannot take stays on the device, waits a day, and the app says so', async () => {
+    const gen = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
+    const a = device('u1');
+    a.signIn(await sessionFor('u1', gen));
+    a.store.set('i:d02', { t: 'stored before it got full' });
+    await a.sync();
+    env.DB.raw.prepare('UPDATE users SET key_count = ?').run(MAX_KEYS);
+    toggleCheck(a.store, a.model(), TODAY, 'd01', true, TODAY); // two new keys
+    vi.advanceTimersByTime(250);
+    let before = requests.length;
+    await a.sync();
+    expect(requests.length - before).toBe(1);
+    expect(a.engine.state.status).toBe('full');
+    expect(a.store.dirtyChanges().map(([k]) => k).sort()).toEqual([`c:${TODAY}:d01`, `n:${TODAY}`]);
+    expect(a.engine.hasPending()).toBe(false); // the app does not sync for them
+
+    // later syncs leave them out, but entries the cloud has still go
+    a.store.set('i:d02', { t: 'renamed while full' });
+    before = requests.length;
+    await a.sync();
+    expect(requests.slice(before).map((r) => r.sent?.changes?.map((c) => (c as unknown[])[0]))).toEqual([['i:d02']]);
+    expect(env.DB.raw.prepare("SELECT v FROM kv WHERE k = 'i:d02'").get()).toEqual({ v: '{"t":"renamed while full"}' });
+    expect(a.engine.state.status).toBe('full');
+
+    // a day later they are tried again: once there is room, they go
+    env.DB.raw.prepare('UPDATE users SET key_count = 0').run();
+    serverNow = REAL + DAY + 1000;
+    vi.setSystemTime(serverNow);
+    await a.sync();
+    expect(a.store.hasDirty()).toBe(false);
+    expect(a.engine.state.status).toBe('idle');
+  });
+});
+
 describe('the daily budget', () => {
   it('an upload bigger than a day’s budget goes on the next day, and pulling never stops', async () => {
-    const gen = await upsertUser(env.DB, 'u1', serverNow);
+    const gen = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
     const a = device('u1');
     const b = device('u1');
     a.signIn(await sessionFor('u1', gen));
@@ -322,7 +473,8 @@ describe('the daily budget', () => {
     }
     a.store.applyRemote(rows, { markDirty: true });
     await a.sync();
-    expect(a.engine.state.status).toBe('idle');
+    // the app says what is going on: the rest goes tomorrow (00:00 UTC)
+    expect(a.engine.state).toMatchObject({ status: 'limited', resumeAt: Date.UTC(2026, 11, 7) });
     const left = a.store.dirtyChanges().length;
     expect(left).toBeGreaterThan(0);
     expect(left).toBeLessThan(rows.length);
@@ -330,7 +482,7 @@ describe('the daily budget', () => {
     // B's own change has to wait for the next day, but it receives what A got in
     toggleCheck(b.store, b.model(), TODAY, 'd07', true, TODAY);
     await b.sync();
-    expect(b.engine.state.status).toBe('idle');
+    expect(b.engine.state.status).toBe('limited');
     expect(b.checked('2025-01-01', 'd01')).toBe(true);
     expect(b.store.hasDirty()).toBe(true);
 
@@ -349,10 +501,11 @@ describe('the daily budget', () => {
     expect(a.store.hasDirty()).toBe(false);
     expect(b.store.hasDirty()).toBe(false);
     expect(snapshot(b.store)).toEqual(snapshot(a.store));
+    expect(a.engine.state.status).toBe('idle');
   });
 
   it('when the server asks to wait, the device waits instead of retrying', async () => {
-    const gen = await upsertUser(env.DB, 'u1', serverNow);
+    const gen = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
     const a = device('u1');
     a.signIn(await sessionFor('u1', gen));
     await a.sync();
@@ -361,9 +514,19 @@ describe('the daily budget', () => {
     const before = requests.length;
     await a.sync();
     expect(requests.at(-1)!.status).toBe(429);
-    expect(a.engine.state.status).toBe('error');
-    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(a.engine.state).toMatchObject({ status: 'limited', resumeAt: Date.UTC(2026, 11, 7) });
+    // nothing the app does on its own sends a request before then: the 5-minute poll, edits, coming back online
+    for (let i = 0; i < 12; i++) {
+      a.engine.schedule(0);
+      a.engine.schedule(1500);
+      void a.sync();
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+    }
     expect(requests).toHaveLength(before + 1);
+    // the user can still ask
+    await a.engine.syncNow({ force: true });
+    expect(requests).toHaveLength(before + 2);
+    expect(requests.at(-1)!.status).toBe(429);
 
     // budgets reset at 00:00 UTC
     const reset = Date.UTC(2026, 11, 7);
@@ -371,7 +534,7 @@ describe('the daily budget', () => {
     await vi.advanceTimersByTimeAsync(reset - Date.now() + 1000);
     // it started on its own, at the reset (it may have finished already, or still be hashing)
     await (a.engine as unknown as { running: Promise<void> | null }).running;
-    expect(requests.length).toBeGreaterThan(before + 1);
+    expect(requests.length).toBeGreaterThan(before + 2);
     expect(a.store.hasDirty()).toBe(false);
     expect(a.engine.state.status).toBe('idle');
   });
@@ -379,7 +542,7 @@ describe('the daily budget', () => {
 
 describe('ordering', () => {
   it('a reorder on one device survives an item added a moment later on another', async () => {
-    const gen = await upsertUser(env.DB, 'u1', serverNow);
+    const gen = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
     const a = device('u1');
     const b = device('u1');
     a.signIn(await sessionFor('u1', gen));
@@ -401,7 +564,7 @@ describe('ordering', () => {
 
 describe('last-writer-wins on the server', () => {
   it('matches the client rule for any text, and refuses text the client would never write', async () => {
-    const gen = await upsertUser(env.DB, 'u1', serverNow);
+    const gen = await upsertUser(env.DB, 'u1', 'tag:u1', serverNow);
     const token = (await sessionFor('u1', gen)).token;
     const post = (changes: unknown[]) =>
       handle(

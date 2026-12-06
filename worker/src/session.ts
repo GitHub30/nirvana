@@ -3,7 +3,8 @@ import { b64urlDecode, b64urlEncode, decodeJsonSegment, utf8 } from './b64';
 /**
  * Stateless session tokens: `v1.<base64url(JSON claims)>.<base64url(HMAC-SHA256)>`.
  * `gen` must match users.gen, so deleting the account revokes every token, and a signed-out
- * session's `sid` is listed in the revoked table until it would have expired.
+ * session's `sid` is listed in the revoked table until every token of it (renewals included)
+ * has expired: SESSION_MAX_AGE_S after signing in.
  */
 
 export interface SessionClaims {
@@ -45,6 +46,15 @@ export async function signSession(claims: SessionClaims, secret: string): Promis
   const payload = b64urlEncode(utf8.encode(JSON.stringify(claims)));
   const sig = await crypto.subtle.sign('HMAC', await hmacKey(secret), utf8.encode(`v1.${payload}`));
   return `v1.${payload}.${b64urlEncode(new Uint8Array(sig))}`;
+}
+
+/**
+ * A keyed hash of the account id. What a deleted account spent today is kept under it until the
+ * day is over (see deleteUser), so no readable account id stays behind after a deletion.
+ */
+export async function accountTag(sub: string, secret: string): Promise<string> {
+  const sig = await crypto.subtle.sign('HMAC', await hmacKey(secret), utf8.encode(`nirvana:spent:${sub}`));
+  return b64urlEncode(new Uint8Array(sig));
 }
 
 /** A new session, right after signing in. */

@@ -158,7 +158,7 @@ export function encodeValue(v: KvValue): string {
 
 /**
  * Last-writer-wins: does the incoming version beat the current one?
- * Must stay identical to the SQL in worker/src/sync.ts.
+ * Must stay identical to the SQL in `push` (worker/src/db.ts): both conditions there.
  */
 export function incomingWins(inU: number, inV: string, curU: number, curV: string): boolean {
   if (inU !== curU) return inU > curU;

@@ -13,5 +13,7 @@ export const PREF_LANG = 'nirvana:lang';
 export const PREF_THEME = 'nirvana:theme';
 export const PREF_SESSION = 'nirvana:session';
 export const PREF_SYNC = 'nirvana:sync';
+/** sign-outs that did not reach the server yet (sent again later) */
+export const PREF_REVOKE = 'nirvana:revoke';
 export const PREF_SIGNED_OUT = 'nirvana:signedOut';
 export const PREF_LANG_HINT = 'nirvana:langHintDismissed';

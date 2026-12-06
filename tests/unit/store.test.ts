@@ -109,6 +109,87 @@ describe('Store', () => {
     expect(a.get('c:2026-12-06:d02')).toBe(1);
   });
 
+  it('an entry pushed and marked clean stays clean: its own earlier save is not merged back', () => {
+    const storage = new MemoryStorage();
+    const s = new Store(storage);
+    s.load();
+    s.set('c:2026-12-06:d01', 1);
+    vi.advanceTimersByTime(250); // saved with its pending flag, as in the app
+    s.markClean(s.dirtyChanges());
+    s.flush();
+    expect(s.hasDirty()).toBe(false);
+    const after = new Store(storage);
+    after.load();
+    expect(after.hasDirty()).toBe(false);
+  });
+
+  it('what another tab still has to push stays pending, also after this tab saves', () => {
+    const storage = new MemoryStorage();
+    const a = new Store(storage);
+    const b = new Store(storage);
+    a.load();
+    b.load();
+    a.applyRemote([['i:ab', { t: 'synced' }, T0 - 5000]]);
+    a.flush();
+    b.mergeFromStorage();
+    a.markAllDirty(); // e.g. "delete cloud data" in tab A, which then closes
+    a.flush();
+    vi.advanceTimersByTime(5);
+    b.set('c:2026-12-06:ab', 1);
+    b.flush(); // merges A's save first
+    const c = new Store(storage);
+    c.load();
+    expect(c.dirtyChanges().map(([k]) => k).sort()).toEqual(['c:2026-12-06:ab', 'i:ab']);
+  });
+
+  it('re-stamping future-dated entries sticks: in memory, on disk and after a reload', () => {
+    const storage = new MemoryStorage();
+    const s = new Store(storage);
+    s.load();
+    const future = T0 + 30 * 86_400_000;
+    s.applyRemote([['i:x', { t: 'from a backup' }, future]], { markDirty: true });
+    vi.advanceTimersByTime(250); // the future stamp is on disk
+    // another tab saved the same old copy meanwhile
+    const other = new Store(storage);
+    other.load();
+    other.set('c:2026-12-06:d01', 1);
+    other.flush();
+    expect([...s.rebaseFuture(T0 + 86_400_000, T0)]).toEqual(['i:x']);
+    s.flush();
+    const stampOf = (st: Store) => st.exportAll().find(([k]) => k === 'i:x')?.[2];
+    expect(stampOf(s)).toBe(T0);
+    const reloaded = new Store(storage);
+    reloaded.load();
+    expect(stampOf(reloaded)).toBe(T0);
+    expect(reloaded.get('c:2026-12-06:d01')).toBe(1);
+    expect(reloaded.dirtyChanges().map(([k]) => k)).toContain('i:x');
+  });
+
+  it('reports a save that failed, and keeps trying until one succeeds', () => {
+    class Full extends MemoryStorage {
+      full = true;
+      override setItem(key: string, value: string): void {
+        if (this.full && key === STORAGE_KEY) throw new DOMException('quota', 'QuotaExceededError');
+        super.setItem(key, value);
+      }
+    }
+    const storage = new Full();
+    const s = new Store(storage);
+    const errors: unknown[] = [];
+    s.onError = (e) => errors.push(e);
+    s.load();
+    s.set('n:2026-12-06', 3);
+    expect(s.flush()).toBe(false);
+    expect(errors).toHaveLength(1);
+    expect(s.pendingSave).toBe(true); // not forgotten: the next save writes it
+    storage.full = false;
+    expect(s.flush()).toBe(true);
+    expect(s.pendingSave).toBe(false);
+    const after = new Store(storage);
+    after.load();
+    expect(after.get('n:2026-12-06')).toBe(3);
+  });
+
   it('notifies subscribers', () => {
     const s = new Store(null);
     const fn = vi.fn();

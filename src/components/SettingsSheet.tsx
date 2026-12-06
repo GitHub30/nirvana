@@ -73,6 +73,14 @@ export function SettingsSheet(p: SheetProps) {
         return dict.syncOffline;
       case 'error':
         return dict.syncError;
+      case 'limited':
+        return fmt(dict.syncLimited, {
+          time: p.sync.resumeAt
+            ? new Intl.DateTimeFormat(p.locale, { dateStyle: 'short', timeStyle: 'short' }).format(new Date(p.sync.resumeAt))
+            : '—',
+        });
+      case 'full':
+        return dict.syncFull;
       default:
         return p.sync.lastSync
           ? fmt(dict.syncedAt, {

@@ -1,4 +1,4 @@
-import { API_BASE, GOOGLE_CLIENT_ID, PREF_SESSION, PREF_SIGNED_OUT } from './config';
+import { API_BASE, GOOGLE_CLIENT_ID, PREF_REVOKE, PREF_SESSION, PREF_SIGNED_OUT } from './config';
 import { readJson, readPref, writeJson, writePref } from './storage';
 
 export interface User {
@@ -126,13 +126,56 @@ export class ApiError extends Error {
   }
 }
 
-/** Ends the session on the server too (best effort: the local sign-out happens regardless). */
-export async function revokeSession(token: string): Promise<void> {
+interface PendingRevoke {
+  token: string;
+  /** when the token expires anyway (ms) */
+  exp: number;
+}
+
+/** Asks the server to end a session. True when it is over (also when it already was). */
+async function endOnServer(token: string): Promise<boolean> {
   try {
-    await fetch(`${API_BASE}/api/logout`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+    const res = await fetch(`${API_BASE}/api/logout`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+    return res.ok || res.status === 401;
   } catch {
-    /* offline: the token still expires on its own */
+    return false; // offline
   }
+}
+
+function pendingRevokes(): PendingRevoke[] {
+  const list = readJson<PendingRevoke[]>(PREF_REVOKE);
+  return Array.isArray(list) ? list.filter((r) => r && typeof r.token === 'string' && typeof r.exp === 'number' && r.exp > Date.now()) : [];
+}
+
+/**
+ * Ends the session on the server too. The local sign-out happens regardless; if the server
+ * could not be reached (offline, rate limited), the token is kept and sent again later
+ * (`retryRevocations`) until the server confirms or the token expires on its own.
+ */
+export async function revokeSession(token: string, exp: number): Promise<boolean> {
+  if (await endOnServer(token)) return true;
+  const list = pendingRevokes().filter((r) => r.token !== token);
+  writeJson(PREF_REVOKE, [...list, { token, exp }].slice(-10));
+  return false;
+}
+
+let retrying: Promise<void> | null = null;
+
+/** Sends sign-outs that did not reach the server again. */
+export function retryRevocations(): Promise<void> {
+  retrying ??= (async () => {
+    try {
+      for (const r of pendingRevokes()) {
+        if (!(await endOnServer(r.token))) continue;
+        writeJson(PREF_REVOKE, pendingRevokes().filter((x) => x.token !== r.token));
+      }
+      const left = pendingRevokes();
+      writeJson(PREF_REVOKE, left.length ? left : null);
+    } finally {
+      retrying = null;
+    }
+  })();
+  return retrying;
 }
 
 /** Exchanges a Google ID token for an app session (verified server-side). */

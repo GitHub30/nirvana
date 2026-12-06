@@ -107,6 +107,10 @@ export interface Dict {
   syncing: string;
   syncOffline: string;
   syncError: string;
+  /** {time}: when sending starts again */
+  syncLimited: string;
+  syncFull: string;
+  saveFailed: string;
   syncNever: string;
   sessionExpired: string;
   switchAccountConfirm: string;

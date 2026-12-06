@@ -22,7 +22,17 @@ import {
   utcDay,
 } from './db';
 import { AuthError, verifyGoogleIdToken } from './google';
-import { assertSecret, newClaims, renewClaims, SESSION_REFRESH_AFTER_S, type SessionClaims, signSession, verifySession } from './session';
+import {
+  accountTag,
+  assertSecret,
+  newClaims,
+  renewClaims,
+  SESSION_MAX_AGE_S,
+  SESSION_REFRESH_AFTER_S,
+  type SessionClaims,
+  signSession,
+  verifySession,
+} from './session';
 import type { Env } from './types';
 
 /**
@@ -30,14 +40,15 @@ import type { Env } from './types';
  *
  *   POST   /api/auth/google  {credential}                 → {token, exp, sub, user}
  *   POST   /api/sync         {v: 2, cursor, epoch?, changes}
- *                            → {cursor, changes, more, epoch, now, rejected, reset?, deferred?, quotaResetAt?, token?, exp?}
+ *                            → {cursor, changes, more, epoch, now, rejected, reset?, deferred?, full?, quotaResetAt?, token?, exp?}
  *   POST   /api/logout                                    → {ok}
  *   DELETE /api/account                                   → {ok}
  *   GET    /api/health                                    → {ok}
  *
  * Sync: the device pushes its pending changes and pulls everything written after its cursor.
- *   rejected  keys the server refuses (invalid, dated too far ahead, or over the storage cap)
+ *   rejected  keys the server refuses (invalid, or dated too far ahead)
  *   deferred  keys not written because the daily budget is used up; send them again after quotaResetAt
+ *   full      keys not stored because the account's storage is full (older clients get them in rejected)
  *   reset     the account was deleted and created again since `epoch`: the pull started over
  *   now       the server clock (ms), so a device whose clock is off can stamp its edits correctly
  */
@@ -165,7 +176,7 @@ async function handleAuth(req: Request, env: Env, nowMs: number): Promise<Respon
   }
   // one Google credential stays valid for an hour: replaying it must not mint sessions without limit
   await rateLimit(env, `auth-sub:${profile.sub}`);
-  const gen = await upsertUser(env.DB, profile.sub, nowMs);
+  const gen = await upsertUser(env.DB, profile.sub, await accountTag(profile.sub, env.SESSION_SECRET), nowMs);
   const claims = newClaims(profile.sub, gen, nowMs);
   return json({
     token: await signSession(claims, env.SESSION_SECRET),
@@ -225,7 +236,14 @@ async function handleSync(req: Request, env: Env, nowMs: number): Promise<Respon
   // only entries that win last-writer-wins are written, and only they count against the budget
   let reads = 0;
   const deferred: string[] = [];
+  const full: string[] = [];
   let written: { rev: number; lastKey: string } | null = null;
+  // a 429 still records what the request read: refusing must not make reading free
+  const overBudget = async () => {
+    if (reads) await chargeReads(env.DB, claims.sub, reads, nowMs);
+    reads = 0;
+    return quotaExceeded(nowMs);
+  };
   if (incoming.size) {
     const current = await currentRows(env.DB, claims.sub, [...incoming.keys()]);
     reads += READ_CHARGE_MIN + 2 * incoming.size;
@@ -239,8 +257,10 @@ async function handleSync(req: Request, env: Env, nowMs: number): Promise<Respon
       if (cur && !incomingWins(u, s, cur.u, cur.v)) continue; // the server has this version or a newer one
       const newKeys = cur ? 0 : 1;
       const newBytes = cur ? byteLength(s) - byteLength(cur.v) : byteLength(k) + byteLength(s);
+      // (an estimate: push() checks the caps again, exactly, inside its transaction)
       if ((newKeys && user.key_count + keys + newKeys > MAX_KEYS) || (newBytes > 0 && user.bytes_used + bytes + newBytes > MAX_BYTES)) {
-        rejected.push(k);
+        if (legacy) rejected.push(k);
+        else full.push(k);
         rejectedCount++;
         continue;
       }
@@ -253,12 +273,12 @@ async function handleSync(req: Request, env: Env, nowMs: number): Promise<Respon
       keys += newKeys;
       bytes += newBytes;
     }
-    if (legacy && deferred.length) throw quotaExceeded(nowMs);
+    if (legacy && deferred.length) throw await overBudget();
     if (rows.length) {
-      const rev = await push(env.DB, claims.sub, user.gen, { rows, writes: 1 + 2 * rows.length, reads, keys, bytes }, nowMs);
+      const rev = await push(env.DB, claims.sub, user.gen, { rows, reads }, nowMs);
       if (rev === null) {
-        // the budget ran out meanwhile (another device of the account pushed at the same time)
-        if (legacy) throw quotaExceeded(nowMs);
+        // the budget or the storage ran out meanwhile (another device of the account pushed at the same time)
+        if (legacy) throw await overBudget();
         deferred.push(...rows.map(([k]) => k));
       } else {
         reads = 0; // recorded with the batch
@@ -290,6 +310,7 @@ async function handleSync(req: Request, env: Env, nowMs: number): Promise<Respon
     res.deferred = deferred;
     res.quotaResetAt = nextUtcDay(nowMs);
   }
+  if (full.length) res.full = full;
   if (Math.floor(nowMs / 1000) - claims.iat > SESSION_REFRESH_AFTER_S) {
     const renewed = renewClaims(claims, nowMs);
     if (renewed.exp > claims.exp) {
@@ -302,11 +323,14 @@ async function handleSync(req: Request, env: Env, nowMs: number): Promise<Respon
 
 async function handleLogout(req: Request, env: Env, nowMs: number): Promise<Response> {
   const claims = await authenticate(req, env, nowMs);
-  await rateLimit(env, `sync:${claims.sub}`);
+  // its own limit: syncing as fast as the limit allows must not keep a session from being ended
+  await rateLimit(env, `logout:${claims.sub}`);
   const user = await getUser(env.DB, claims.sub, claims.sid);
   // a session of a deleted account, or one already ended, is over anyway
   if (user && user.gen === claims.gen && !user.revoked) {
-    if (!(await revokeSession(env.DB, claims.sub, claims.gen, claims.sid, claims.exp, nowMs))) throw quotaExceeded(nowMs);
+    // listed until every token of the session has expired: renewed copies of it expire later than this one
+    const ended = await revokeSession(env.DB, claims.sub, claims.gen, claims.sid, claims.auth + SESSION_MAX_AGE_S, nowMs);
+    if (ended === 'over') throw quotaExceeded(nowMs);
   }
   return json({ ok: true });
 }
@@ -315,7 +339,7 @@ async function handleDelete(req: Request, env: Env, nowMs: number): Promise<Resp
   const claims = await authenticate(req, env, nowMs);
   await rateLimit(env, `sync:${claims.sub}`);
   await authorize(env, claims);
-  await deleteUser(env.DB, claims.sub);
+  await deleteUser(env.DB, claims.sub, await accountTag(claims.sub, env.SESSION_SECRET), nowMs);
   return json({ ok: true });
 }
 

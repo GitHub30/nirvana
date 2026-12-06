@@ -10,12 +10,21 @@ export const PULL_LIMIT = 1000;
  * storing an entry writes two rows (the kv row and its index entry) and each write batch also
  * updates the account row; returning an entry reads about two rows.
  */
-/** rows written per account per UTC day */
+/**
+ * Rows written per account per UTC day by write batches: a batch that does not fit writes nothing.
+ * Two kinds of writes may go past it, both bounded: the one-row record of what a request read
+ * (at most MAX_BOOKKEEPING_WRITES a day) and signing out (SIGN_OUT_RESERVE), so that receiving
+ * changes keeps working and a session can always be ended.
+ */
 export const DAILY_WRITE_LIMIT = 10_000;
 /** rows read per account per UTC day */
 export const DAILY_READ_LIMIT = 200_000;
 /** the least a request that reads entries is charged (the account row, lookups, bookkeeping) */
 export const READ_CHARGE_MIN = 50;
+/** each request that reads something records it with one row, and is charged at least READ_CHARGE_MIN + 2 reads */
+export const MAX_BOOKKEEPING_WRITES = Math.ceil(DAILY_READ_LIMIT / (READ_CHARGE_MIN + 2));
+/** how far past the write budget signing out still works: more than bookkeeping can ever use, plus room for sign-outs */
+export const SIGN_OUT_RESERVE = MAX_BOOKKEEPING_WRITES + 1_000;
 /** what one account may store */
 export const MAX_KEYS = 50_000;
 export const MAX_BYTES = 8 * 1024 * 1024;
@@ -50,13 +59,26 @@ export const byteLength = (s: string): number => utf8.encode(s).length;
 
 /**
  * Returns the account's session generation, creating the account on its first sign-in.
- * Signing in to an existing account writes nothing.
+ * Signing in to an existing account writes nothing. An account created again on the day it was
+ * deleted starts with what was spent that day (`tag`: see accountTag), so deleting it does not
+ * renew its budgets.
  */
-export async function upsertUser(db: D1Database, sub: string, nowMs: number): Promise<number> {
+export async function upsertUser(db: D1Database, sub: string, tag: string, nowMs: number): Promise<number> {
   const found = await db.prepare('SELECT gen FROM users WHERE sub = ?1').bind(sub).first<{ gen: number }>();
   if (found) return found.gen;
-  const [, created] = await db.batch<{ gen: number }>([
-    db.prepare('INSERT INTO users (sub, gen, rev, created_at, updated_at) VALUES (?1, ?2, 0, ?2, ?2) ON CONFLICT (sub) DO NOTHING').bind(sub, nowMs),
+  const day = utcDay(nowMs);
+  const [, , created] = await db.batch<{ gen: number }>([
+    // (an INSERT ... SELECT with an upsert clause needs a WHERE clause)
+    db
+      .prepare(
+        `INSERT INTO users (sub, gen, rev, created_at, updated_at, quota_day, quota_used, read_day, read_used)
+         SELECT ?1, ?2, 0, ?2, ?2, coalesce(s.day, ''), coalesce(s.quota_used, 0), coalesce(s.day, ''), coalesce(s.read_used, 0)
+         FROM (SELECT 1) LEFT JOIN spent AS s ON s.id = ?3 AND s.day = ?4
+         WHERE true
+         ON CONFLICT (sub) DO NOTHING`,
+      )
+      .bind(sub, nowMs, tag, day),
+    db.prepare('DELETE FROM spent WHERE day < ?1').bind(day),
     db.prepare('SELECT gen FROM users WHERE sub = ?1').bind(sub),
   ]);
   const gen = created?.results[0]?.gen;
@@ -88,20 +110,18 @@ export async function currentRows(db: D1Database, sub: string, keys: string[]): 
 
 export interface WritePlan {
   rows: Row[];
-  /** rows written, as charged to the daily budget */
-  writes: number;
   /** rows read so far by this request */
   reads: number;
-  /** new keys, and the change in stored bytes */
-  keys: number;
-  bytes: number;
 }
 
 /**
  * Writes a batch in one transaction: the account's rev is bumped once and every row that still
- * wins last-writer-wins is stored with it. The UPDATE only runs while the account is within its
- * budgets, and it stamps the batch with a fresh id that the INSERT requires, so a batch over
- * budget writes nothing at all. Returns the rev of the batch, or null when nothing was written.
+ * wins last-writer-wins is stored with it. What the batch writes, and how it changes the stored
+ * keys and bytes, is worked out inside the transaction from the rows it will really change (other
+ * requests of the account may have written some of them since this one looked). The UPDATE only
+ * runs while the account stays within its budget and storage caps, and it stamps the batch with a
+ * fresh id that the INSERT requires, so a batch that does not fit writes nothing at all.
+ * Returns the rev of the batch, or null when nothing was written.
  */
 export async function push(db: D1Database, sub: string, gen: number, plan: WritePlan, nowMs: number): Promise<number | null> {
   if (!plan.rows.length) return null;
@@ -110,23 +130,33 @@ export async function push(db: D1Database, sub: string, gen: number, plan: Write
   const [update] = await db.batch<{ rev: number }>([
     db
       .prepare(
+        // d: the rows of the batch that win last-writer-wins (the same rule as the INSERT below):
+        // n rows written (two rows each: the entry and its index entry), new keys, change in bytes
         `UPDATE users SET
            rev = rev + 1,
-           quota_used = (CASE WHEN quota_day = ?2 THEN quota_used ELSE 0 END) + ?3,
+           quota_used = (CASE WHEN quota_day = ?2 THEN quota_used ELSE 0 END) + 1 + 2 * d.n,
            quota_day = ?2,
-           read_used = (CASE WHEN read_day = ?2 THEN read_used ELSE 0 END) + ?4,
+           read_used = (CASE WHEN read_day = ?2 THEN read_used ELSE 0 END) + ?3,
            read_day = ?2,
-           key_count = key_count + ?5,
-           bytes_used = bytes_used + ?6,
-           push_id = ?7,
-           updated_at = ?8
-         WHERE sub = ?1 AND gen = ?9
-           AND (CASE WHEN quota_day = ?2 THEN quota_used ELSE 0 END) + ?3 <= ?10
-           AND (?5 <= 0 OR key_count + ?5 <= ?11)
-           AND (?6 <= 0 OR bytes_used + ?6 <= ?12)
+           key_count = key_count + d.keys,
+           bytes_used = bytes_used + d.bytes,
+           push_id = ?5,
+           updated_at = ?6
+         FROM (
+           SELECT count(*) AS n, count(*) - count(kv.k) AS keys,
+             coalesce(sum(length(CAST(j.value ->> 1 AS BLOB))
+               + CASE WHEN kv.k IS NULL THEN length(CAST(j.value ->> 0 AS BLOB)) ELSE -length(CAST(kv.v AS BLOB)) END), 0) AS bytes
+           FROM json_each(?4) AS j
+           LEFT JOIN kv ON kv.sub = ?1 AND kv.k = j.value ->> 0
+           WHERE kv.k IS NULL OR j.value ->> 2 > kv.u OR (j.value ->> 2 = kv.u AND j.value ->> 1 > kv.v)
+         ) AS d
+         WHERE users.sub = ?1 AND users.gen = ?7
+           AND (CASE WHEN quota_day = ?2 THEN quota_used ELSE 0 END) + 1 + 2 * d.n <= ?8
+           AND (d.keys <= 0 OR key_count + d.keys <= ?9)
+           AND (d.bytes <= 0 OR bytes_used + d.bytes <= ?10)
          RETURNING rev`,
       )
-      .bind(sub, day, plan.writes, plan.reads, plan.keys, plan.bytes, id, nowMs, gen, DAILY_WRITE_LIMIT, MAX_KEYS, MAX_BYTES),
+      .bind(sub, day, plan.reads, JSON.stringify(plan.rows), id, nowMs, gen, DAILY_WRITE_LIMIT, MAX_KEYS, MAX_BYTES),
     db
       .prepare(
         `INSERT INTO kv (sub, k, v, u, rev)
@@ -142,7 +172,11 @@ export async function push(db: D1Database, sub: string, gen: number, plan: Write
   return typeof rev === 'number' ? rev : null;
 }
 
-/** Records reads that no write batch recorded (one row written, also charged). */
+/**
+ * Records reads that no write batch recorded (one row written, also charged). It has no budget
+ * guard, so receiving keeps working once the write budget is used up; the read budget bounds it
+ * (MAX_BOOKKEEPING_WRITES).
+ */
 export async function chargeReads(db: D1Database, sub: string, reads: number, nowMs: number): Promise<void> {
   const day = utcDay(nowMs);
   await db
@@ -177,15 +211,26 @@ export async function pull(
 }
 
 /**
- * Ends one session (signing out) until it would have expired anyway. It costs writes like any
- * other request, so it is charged to the account's budget; over budget it does nothing.
+ * Ends one session (signing out) until every token of it has expired (`exp`: the latest expiry
+ * any renewal of it can have). It is charged to the account's write budget, and allowed past it
+ * by SIGN_OUT_RESERVE, which nothing else can use up: so whoever else holds a copy of the token
+ * cannot keep it alive by using up the budget.
+ * Returns 'ended', 'gone' (the account was deleted or re-created: the session is over anyway)
+ * or 'over' (the reserve is used up too).
  */
-export async function revokeSession(db: D1Database, sub: string, gen: number, sid: string, exp: number, nowMs: number): Promise<boolean> {
+export async function revokeSession(
+  db: D1Database,
+  sub: string,
+  gen: number,
+  sid: string,
+  exp: number,
+  nowMs: number,
+): Promise<'ended' | 'gone' | 'over'> {
   const day = utcDay(nowMs);
   const id = crypto.randomUUID();
   // the account row, the revoked row and its index entry
   const cost = 3;
-  const [update] = await db.batch([
+  const [update, , , account] = await db.batch<{ gen: number }>([
     db
       .prepare(
         `UPDATE users SET
@@ -193,19 +238,40 @@ export async function revokeSession(db: D1Database, sub: string, gen: number, si
            quota_day = ?2,
            push_id = ?4
          WHERE sub = ?1 AND gen = ?5 AND (CASE WHEN quota_day = ?2 THEN quota_used ELSE 0 END) + ?3 <= ?6
-         RETURNING 1 AS ok`,
+         RETURNING gen`,
       )
-      .bind(sub, day, cost, id, gen, DAILY_WRITE_LIMIT),
+      .bind(sub, day, cost, id, gen, DAILY_WRITE_LIMIT + SIGN_OUT_RESERVE),
     db
       .prepare('INSERT INTO revoked (sid, exp) SELECT ?1, ?2 FROM users WHERE sub = ?3 AND push_id = ?4 ON CONFLICT (sid) DO NOTHING')
       .bind(sid, exp, sub, id),
     // forget sessions that have expired by now (cheap: the exp index finds them)
     db.prepare('DELETE FROM revoked WHERE exp < ?1').bind(Math.floor(nowMs / 1000)),
+    db.prepare('SELECT gen FROM users WHERE sub = ?1').bind(sub),
   ]);
-  return !!update?.results.length;
+  if (update?.results.length) return 'ended';
+  return account?.results[0]?.gen === gen ? 'over' : 'gone';
 }
 
-/** Removes everything stored for the account (and with it, every session). */
-export async function deleteUser(db: D1Database, sub: string): Promise<void> {
-  await db.batch([db.prepare('DELETE FROM kv WHERE sub = ?1').bind(sub), db.prepare('DELETE FROM users WHERE sub = ?1').bind(sub)]);
+/**
+ * Removes everything stored for the account (and with it, every session). What the account spent
+ * today, plus what the deletion itself writes, is kept under `tag` until the day is over, so an
+ * account created again the same day starts from there (see upsertUser).
+ */
+export async function deleteUser(db: D1Database, sub: string, tag: string, nowMs: number): Promise<void> {
+  const day = utcDay(nowMs);
+  await db.batch([
+    // the deletion writes two rows per entry, the account row, and the spent row with its index entry
+    db
+      .prepare(
+        `INSERT INTO spent (id, day, quota_used, read_used)
+         SELECT ?2, ?3, (CASE WHEN quota_day = ?3 THEN quota_used ELSE 0 END) + 2 * key_count + 3,
+           CASE WHEN read_day = ?3 THEN read_used ELSE 0 END
+         FROM users WHERE sub = ?1
+         ON CONFLICT (id) DO UPDATE SET day = excluded.day, quota_used = excluded.quota_used, read_used = excluded.read_used`,
+      )
+      .bind(sub, tag, day),
+    db.prepare('DELETE FROM kv WHERE sub = ?1').bind(sub),
+    db.prepare('DELETE FROM users WHERE sub = ?1').bind(sub),
+    db.prepare('DELETE FROM spent WHERE day < ?1').bind(day),
+  ]);
 }

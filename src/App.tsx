@@ -15,6 +15,7 @@ import {
   initGsi,
   loadGsi,
   loadSession,
+  retryRevocations,
   revokeSession,
   type Session,
   saveSession,
@@ -136,10 +137,23 @@ export function App({ lang, store, ssr = false }: AppProps) {
   useEffect(
     () =>
       store.subscribe(() => {
-        if (store.hasDirty()) sync?.schedule(1500);
+        if (sync?.hasPending()) sync.schedule(1500);
       }),
     [store, sync],
   );
+
+  // this device could not save (storage full): say so, at most once a minute
+  useEffect(() => {
+    let last = 0;
+    store.onError = () => {
+      if (Date.now() - last < 60_000) return;
+      last = Date.now();
+      show(dict.saveFailed, { duration: 8000 });
+    };
+    return () => {
+      store.onError = () => {};
+    };
+  }, [store, show, dict]);
 
   // ---------------------------------------------------------------- lifecycle
   useEffect(() => {
@@ -159,14 +173,19 @@ export function App({ lang, store, ssr = false }: AppProps) {
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
         store.flush();
-        if (sessionRef.current && store.hasDirty()) void sync?.syncNow({ keepalive: true });
+        if (sessionRef.current && sync?.hasPending()) void sync.syncNow({ keepalive: true });
       } else {
         refreshToday();
         sync?.schedule(300);
+        void retryRevocations();
       }
     };
     const onPageHide = () => store.flush();
-    const onOnline = () => sync?.schedule(100);
+    const onOnline = () => {
+      sync?.schedule(100);
+      void retryRevocations();
+    };
+    void retryRevocations(); // sign-outs that did not reach the server last time
     const onStorage = (e: StorageEvent) => {
       if (e.key === STORAGE_KEY) store.mergeFromStorage();
       if (e.key === PREF_SESSION) {
@@ -232,7 +251,7 @@ export function App({ lang, store, ssr = false }: AppProps) {
         const previous = sync?.lastSub ?? null;
         if (previous && previous !== s.sub) {
           if (!confirm(dict.switchAccountConfirm)) {
-            void revokeSession(s.token); // the session just created is not used
+            void revokeSession(s.token, s.exp); // the session just created is not used
             if (gsiLoaded()) window.google?.accounts?.id?.disableAutoSelect();
             return;
           }
@@ -443,7 +462,7 @@ export function App({ lang, store, ssr = false }: AppProps) {
   const signOut = () => {
     const s = sessionRef.current;
     sync?.stop(false);
-    if (s) void revokeSession(s.token);
+    if (s) void revokeSession(s.token, s.exp);
     signOutLocal('user');
     show(dict.signedOut);
   };
@@ -554,7 +573,7 @@ export function App({ lang, store, ssr = false }: AppProps) {
           onClose={() => setSheetOpen(false)}
           onRenderGoogleButton={renderGoogleButton}
           onSignOut={signOut}
-          onSyncNow={() => void sync?.syncNow()}
+          onSyncNow={() => void sync?.syncNow({ force: true })}
           onDeleteCloud={() => void deleteCloud()}
           onTheme={chooseTheme}
           onFullscreen={() => void toggleFullscreen()}

@@ -39,6 +39,14 @@ export class Store {
   private clockOffset = 0;
   /** device clock minus the monotonic clock when the offset was learned: if that changes, the device clock was set */
   private clockBase = 0;
+  /**
+   * The saved text this tab last read or wrote. Saved text that is still this exact string holds
+   * nothing new from another tab, so it is not merged again: merging this tab's own earlier save
+   * would bring back what has changed here since (pending flags, re-stamped entries).
+   */
+  private lastRaw: string | null | undefined;
+  /** the last write to localStorage failed (quota): the next save must not be skipped */
+  private saveFailed = false;
 
   constructor(private storage: Storage | null) {}
 
@@ -80,9 +88,11 @@ export class Store {
   /** Loads persisted data (invalid entries are dropped). */
   load(): void {
     this.map.clear();
-    for (const [k, v, u, d] of this.readPersisted()) {
+    const raw = this.readRaw();
+    for (const [k, v, u, d] of parsePersisted(raw)) {
       this.map.set(k, { v, u, s: encodeValue(v), ...(d ? { d: 1 as const } : {}) });
     }
+    if (raw !== undefined) this.lastRaw = raw;
     this.version++;
   }
 
@@ -91,8 +101,12 @@ export class Store {
    * so pending changes of this tab are not lost.
    */
   mergeFromStorage(): void {
+    const raw = this.readRaw();
+    // unchanged since this tab last read or wrote it: nothing from another tab to take in
+    if (raw === undefined || raw === this.lastRaw) return;
+    this.lastRaw = raw;
     let changed = false;
-    for (const [k, v, u, d] of this.readPersisted()) {
+    for (const [k, v, u, d] of parsePersisted(raw)) {
       const s = encodeValue(v);
       const cur = this.map.get(k);
       if (!cur || incomingWins(u, s, cur.u, cur.s)) {
@@ -106,32 +120,14 @@ export class Store {
     if (changed) this.emit(false);
   }
 
-  private readPersisted(): PersistedEntry[] {
-    if (!this.storage) return [];
-    let raw: string | null = null;
+  /** The saved text (null when nothing is saved), or undefined when it cannot be read. */
+  private readRaw(): string | null | undefined {
+    if (!this.storage) return undefined;
     try {
-      raw = this.storage.getItem(STORAGE_KEY);
+      return this.storage.getItem(STORAGE_KEY);
     } catch (e) {
       this.onError(e);
-      return [];
-    }
-    if (!raw) return [];
-    try {
-      const data = JSON.parse(raw) as Persisted;
-      if (!data || data.v !== 1 || !Array.isArray(data.e)) return [];
-      const out: PersistedEntry[] = [];
-      for (const row of data.e) {
-        if (!Array.isArray(row) || row.length < 3) continue;
-        const [k, raw, u, d] = row;
-        if (typeof k !== 'string') continue;
-        // no upper bound on u: a device clock that is far behind must never make saved data disappear
-        const v = repairValue(k, raw);
-        if (!isValidEntry(k, v) || !isValidStamp(u)) continue;
-        out.push([k, v, u, d === 1 || v !== raw ? 1 : 0]);
-      }
-      return out;
-    } catch {
-      return [];
+      return undefined;
     }
   }
 
@@ -187,19 +183,19 @@ export class Store {
     return n;
   }
 
-  /** Local changes not yet acknowledged by the server. */
-  dirtyChanges(limit = Infinity): Change[] {
+  /** Local changes not yet acknowledged by the server (except the keys in `skip`). */
+  dirtyChanges(limit = Infinity, skip?: ReadonlySet<string>): Change[] {
     const out: Change[] = [];
     for (const [k, e] of this.map) {
-      if (!e.d) continue;
+      if (!e.d || skip?.has(k)) continue;
       out.push([k, e.v, e.u]);
       if (out.length >= limit) break;
     }
     return out;
   }
 
-  hasDirty(): boolean {
-    for (const e of this.map.values()) if (e.d) return true;
+  hasDirty(skip?: ReadonlySet<string>): boolean {
+    for (const [k, e] of this.map) if (e.d && !skip?.has(k)) return true;
     return false;
   }
 
@@ -228,6 +224,8 @@ export class Store {
    * Returns the keys that were re-stamped.
    */
   rebaseFuture(limit: number, to: number): Set<string> {
+    // take in what other tabs saved first, so a copy of the old stamp on disk cannot win it back
+    this.mergeFromStorage();
     const keys = new Set<string>();
     for (const [k, e] of this.map) {
       if (e.u <= limit) continue;
@@ -235,7 +233,12 @@ export class Store {
       e.d = 1;
       keys.add(k);
     }
-    if (keys.size) this.emit(true);
+    if (keys.size) {
+      // saved right away, without merging again: the old stamps on disk would win last-writer-wins
+      this.version++;
+      this.write();
+      for (const fn of this.listeners) fn();
+    }
     return keys;
   }
 
@@ -255,24 +258,63 @@ export class Store {
     this.saveTimer = setTimeout(() => this.flush(), 200);
   }
 
-  /** Writes pending changes to localStorage immediately. */
-  flush(): void {
-    clearTimeout(this.saveTimer);
-    this.saveTimer = undefined;
-    if (!this.storage) return;
+  /** Writes pending changes to localStorage immediately. Returns false if they could not be saved. */
+  flush(): boolean {
+    if (!this.storage) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = undefined;
+      return true;
+    }
     // Another tab may have saved since our last read (its storage event can still be queued):
     // merge first so its changes are never overwritten.
     this.mergeFromStorage();
-    const data: Persisted = { v: 1, e: [] };
-    for (const [k, e] of this.map) data.e.push([k, e.v, e.u, e.d ? 1 : 0]);
-    try {
-      this.storage.setItem(STORAGE_KEY, JSON.stringify(data));
-    } catch (e) {
-      this.onError(e);
-    }
+    return this.write();
   }
 
+  /** Saves the map as it is (callers merge first). */
+  private write(): boolean {
+    clearTimeout(this.saveTimer);
+    this.saveTimer = undefined;
+    if (!this.storage) return true;
+    const data: Persisted = { v: 1, e: [] };
+    for (const [k, e] of this.map) data.e.push([k, e.v, e.u, e.d ? 1 : 0]);
+    const json = JSON.stringify(data);
+    try {
+      this.storage.setItem(STORAGE_KEY, json);
+    } catch (e) {
+      this.saveFailed = true;
+      this.onError(e);
+      return false;
+    }
+    this.lastRaw = json;
+    this.saveFailed = false;
+    return true;
+  }
+
+  /** Changes not yet on disk: a save is scheduled, or the last one failed. */
   get pendingSave(): boolean {
-    return this.saveTimer !== undefined;
+    return this.saveTimer !== undefined || this.saveFailed;
+  }
+}
+
+/** Parses saved text; invalid entries are dropped, repaired ones come back pending. */
+function parsePersisted(raw: string | null | undefined): PersistedEntry[] {
+  if (!raw) return [];
+  try {
+    const data = JSON.parse(raw) as Persisted;
+    if (!data || data.v !== 1 || !Array.isArray(data.e)) return [];
+    const out: PersistedEntry[] = [];
+    for (const row of data.e) {
+      if (!Array.isArray(row) || row.length < 3) continue;
+      const [k, value, u, d] = row;
+      if (typeof k !== 'string') continue;
+      // no upper bound on u: a device clock that is far behind must never make saved data disappear
+      const v = repairValue(k, value);
+      if (!isValidEntry(k, v) || !isValidStamp(u)) continue;
+      out.push([k, v, u, d === 1 || v !== value ? 1 : 0]);
+    }
+    return out;
+  } catch {
+    return [];
   }
 }

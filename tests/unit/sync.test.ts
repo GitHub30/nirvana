@@ -47,7 +47,7 @@ interface Device {
 }
 
 async function device(sub = 'user-1'): Promise<Device> {
-  const gen = await upsertUser(env.DB, sub, 1);
+  const gen = await upsertUser(env.DB, sub, `tag:${sub}`, 1);
   const session: Session = { token: await signSession(newClaims(sub, gen), SECRET), exp: Date.now() + 86_400_000, sub, user: { name: 'T' } };
   const store = new Store(null);
   seedDefaults(store);

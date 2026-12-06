@@ -57,16 +57,29 @@ async function walk(dir) {
 }
 
 const all = (await walk(dist)).map((f) => relative(dist, f).split('\\').join('/'));
-/** what the service worker caches for offline use, with the SHA-256 it checks before serving a cached copy */
+/** the Content-Type the service worker serves a cached copy with (never the one stored with it) */
+const TYPES = {
+  html: 'text/html; charset=utf-8',
+  js: 'text/javascript; charset=utf-8',
+  css: 'text/css; charset=utf-8',
+  svg: 'image/svg+xml',
+  png: 'image/png',
+  webmanifest: 'application/manifest+json',
+  txt: 'text/plain; charset=utf-8',
+};
+/** what the service worker caches for offline use: path → [the SHA-256 it checks before serving a copy, Content-Type] */
 const precache = {};
 for (const f of all
   .filter((f) => !/^(og|screenshots)\//.test(f))
   .filter((f) => !/(^|\/)(404\.html|sw\.js|sitemap\.xml|robots\.txt|llms(-full)?\.txt)$/.test(f))
   .filter((f) => !/\.(map|md)$/.test(f))
   .sort()) {
-  precache[BASE + f.replace(/(^|\/)index\.html$/, '$1')] = createHash('sha256')
+  const type = TYPES[f.slice(f.lastIndexOf('.') + 1)];
+  if (!type) throw new Error(`no Content-Type for ${f}: add it to TYPES in scripts/prerender.mjs`);
+  const sha = createHash('sha256')
     .update(await readFile(join(dist, f)))
     .digest('base64');
+  precache[BASE + f.replace(/(^|\/)index\.html$/, '$1')] = [sha, type];
 }
 
 const hash = createHash('sha256');
