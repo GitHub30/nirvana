@@ -369,9 +369,8 @@ describe('the daily budget', () => {
     const reset = Date.UTC(2026, 11, 7);
     serverNow = reset + 1000;
     await vi.advanceTimersByTimeAsync(reset - Date.now() + 1000);
-    const retry = (a.engine as unknown as { running: Promise<void> | null }).running;
-    expect(retry).not.toBeNull(); // it started on its own, at the reset
-    await retry;
+    // it started on its own, at the reset (it may have finished already, or still be hashing)
+    await (a.engine as unknown as { running: Promise<void> | null }).running;
     expect(requests.length).toBeGreaterThan(before + 1);
     expect(a.store.hasDirty()).toBe(false);
     expect(a.engine.state.status).toBe('idle');
