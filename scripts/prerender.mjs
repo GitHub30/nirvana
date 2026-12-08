@@ -70,7 +70,7 @@ const TYPES = {
 /** what the service worker caches for offline use: path → [the SHA-256 it checks before serving a copy, Content-Type] */
 const precache = {};
 for (const f of all
-  .filter((f) => !/^(og|screenshots)\//.test(f))
+  .filter((f) => !/^(og|screenshots|article)\//.test(f))
   .filter((f) => !/(^|\/)(404\.html|sw\.js|sitemap\.xml|robots\.txt|llms(-full)?\.txt)$/.test(f))
   .filter((f) => !/\.(map|md)$/.test(f))
   .sort()) {
