@@ -934,29 +934,27 @@ svg {
   outline-offset: 3px;
 }
 
+/* the title and its description run on as one paragraph (no line break between them) */
 .item-text {
-  display: flex;
-  flex-direction: column;
+  display: block;
   min-width: 0;
-  gap: 1px;
+  line-height: 1.55;
+  padding-top: 1px;
 }
 
 .item-title {
   font-weight: 700;
   font-size: 1rem;
-  line-height: 1.45;
+  margin-right: 0.25em;
 }
 
 .item-desc {
   font-size: 0.875rem;
-  line-height: 1.55;
   color: var(--muted);
 }
 
 .item-plain {
   font-size: 1rem;
-  line-height: 1.55;
-  padding-top: 1px;
 }
 
 /* edit mode */

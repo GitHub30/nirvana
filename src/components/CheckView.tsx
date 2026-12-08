@@ -199,7 +199,7 @@ function ItemText({ text }: { text: string }) {
   return (
     <span class="item-text">
       {title && <strong class="item-title">{title}</strong>}
-      {/* separate words for text extraction and accessible-name checks (flex items: the space is not drawn) */}
+      {/* separates the words for text extraction and accessible names, and on screen */}
       {title && ' '}
       <span class={title ? 'item-desc' : 'item-plain'}>{desc}</span>
     </span>
