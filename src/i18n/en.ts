@@ -103,6 +103,8 @@ export const en: Dict = {
   deleteCloud: 'Delete cloud data',
   deleteCloudConfirm: 'This deletes all records stored in the cloud and signs you out. Records on this device are kept. Continue?',
   deleteCloudDone: 'Cloud data deleted',
+  deleteCloudFailed: 'Couldn’t delete the cloud data. Please try again.',
+  cloudDeletedElsewhere: 'Signed out: the cloud data was deleted on another device. The records on this device are kept.',
   appearance: 'Appearance',
   fullscreen: 'Full screen',
   exitFullscreen: 'Exit full screen',

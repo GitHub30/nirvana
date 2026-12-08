@@ -226,6 +226,9 @@ function CheckList({
               <input
                 type="checkbox"
                 class="check-input"
+                // the browser must not restore a tick from an earlier visit by position (history, tab restore):
+                // main.tsx takes the boxes ticked before the app loaded as the visitor's own ticks
+                autoComplete="off"
                 checked={on}
                 onChange={(e) => onToggle(item.id, (e.currentTarget as HTMLInputElement).checked)}
               />

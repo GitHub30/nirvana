@@ -272,24 +272,14 @@ export function undoDelete(store: Store, model: Model, undo: DeletedItem, today:
   const current = model.items.map((i) => i.id);
   if (current.includes(undo.id)) return 'present';
   if (current.length >= MAX_ITEMS) return 'full';
-  // the place that keeps the most of the order the list had: the fewest items now on the other side
-  // of it than they were (the first such place)
+  // its place in the order the list had: next to the items that kept their order since (the longest run
+  // of items still in their old order), after the last of them that was before it
   const rank = new Map(undo.order.map((x, i) => [x, i]));
   const at = rank.get(undo.id) ?? -1;
-  const side = (x: string) => {
-    const r = rank.get(x);
-    return r === undefined || at < 0 ? 0 : r < at ? -1 : 1;
-  };
-  let cost = current.filter((x) => side(x) < 0).length;
-  let best = 0;
-  let least = cost;
-  for (let i = 0; i < current.length; i++) {
-    cost += side(current[i]!);
-    if (cost < least) {
-      least = cost;
-      best = i + 1;
-    }
-  }
+  const kept = at < 0 ? [] : keptInOrder(current.map((x) => rank.get(x)));
+  const before = kept.filter((i) => rank.get(current[i]!)! < at);
+  const after = kept.find((i) => rank.get(current[i]!)! > at);
+  const best = before.length ? before[before.length - 1]! + 1 : after !== undefined ? after : 0;
   const order = [...current];
   order.splice(best, 0, undo.id);
   store.setMany([
@@ -299,6 +289,31 @@ export function undoDelete(store: Store, model: Model, undo: DeletedItem, today:
     ...touchTodayTotal(model, today, model.items.length + 1),
   ]);
   return 'restored';
+}
+
+/** Indices of the longest run of items (with a rank) whose ranks still increase: the ones that kept their order. */
+function keptInOrder(ranks: (number | undefined)[]): number[] {
+  const len: number[] = [];
+  const prev: number[] = [];
+  let end = -1;
+  for (let i = 0; i < ranks.length; i++) {
+    len[i] = 0;
+    prev[i] = -1;
+    const r = ranks[i];
+    if (r === undefined) continue;
+    len[i] = 1;
+    for (let j = 0; j < i; j++) {
+      const q = ranks[j];
+      if (q !== undefined && q < r && len[j]! + 1 > len[i]!) {
+        len[i] = len[j]! + 1;
+        prev[i] = j;
+      }
+    }
+    if (end < 0 || len[i]! > len[end]!) end = i;
+  }
+  const run: number[] = [];
+  for (let i = end; i >= 0; i = prev[i]!) run.unshift(i);
+  return run;
 }
 
 export function moveItem(store: Store, model: Model, from: number, to: number): boolean {

@@ -103,6 +103,8 @@ export const vi: Dict = {
   deleteCloud: 'Xóa dữ liệu trên đám mây',
   deleteCloudConfirm: 'Thao tác này sẽ xóa toàn bộ ghi nhận trên đám mây và đăng xuất. Ghi nhận trên thiết bị này vẫn được giữ. Tiếp tục?',
   deleteCloudDone: 'Đã xóa dữ liệu trên đám mây',
+  deleteCloudFailed: 'Không thể xóa dữ liệu trên đám mây. Vui lòng thử lại.',
+  cloudDeletedElsewhere: 'Đã đăng xuất vì dữ liệu trên đám mây đã bị xóa trên một thiết bị khác. Các bản ghi trên thiết bị này vẫn được giữ nguyên.',
   appearance: 'Hiển thị',
   fullscreen: 'Toàn màn hình',
   exitFullscreen: 'Thoát toàn màn hình',

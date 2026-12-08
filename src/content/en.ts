@@ -73,7 +73,7 @@ export const en: Content = {
     heading: 'Privacy',
     paragraphs: [
       'Your checks and items are stored in your browser (localStorage) on this device. There is no advertising and no analytics tracking.',
-      'If you sign in with Google, only your Google account identifier and your records are stored on the server (Cloudflare) for syncing. Your email address and name are not stored on the server. You can delete the cloud data at any time in Settings. Deleted data can no longer be read by anyone at once, and what is left of it on the server is erased automatically, which can take a few days for large amounts.',
+      'If you sign in with Google, only your Google account identifier and your records are stored on the server (Cloudflare) for syncing. Your email address and name are not stored on the server. You can delete the cloud data at any time in Settings. Deleted data immediately stops being readable from any device or account. What is left of it on the server is erased automatically, which can take several days for large amounts, and the database’s backups (Cloudflare D1 Time Travel) keep earlier states for up to 30 days. Other devices that are still signed in keep their own copies and are signed out.',
     ],
   },
   features: [

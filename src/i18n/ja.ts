@@ -103,6 +103,8 @@ export const ja: Dict = {
   deleteCloud: 'クラウドのデータを削除',
   deleteCloudConfirm: 'クラウドに保存された記録をすべて削除し、ログアウトします。この端末の記録は残ります。よろしいですか？',
   deleteCloudDone: 'クラウドのデータを削除しました',
+  deleteCloudFailed: 'クラウドのデータを削除できませんでした。もう一度お試しください。',
+  cloudDeletedElsewhere: '別の端末でクラウドのデータが削除されたため、ログアウトしました。この端末の記録はそのまま残っています。',
   appearance: '表示',
   fullscreen: '全画面表示',
   exitFullscreen: '全画面を終了',

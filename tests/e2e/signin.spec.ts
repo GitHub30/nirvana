@@ -137,6 +137,9 @@ test('sign in on two devices, sync both ways, sign out, delete cloud data', asyn
   // ...and ends A's session on the server too (B's keeps working)
   await expect.poll(() => (env.DB.raw.prepare('SELECT count(*) AS n FROM revoked').get() as { n: number }).n).toBe(1);
 
+  // A signs in again (a deliberate sign-in)
+  await signIn(a);
+
   // B deletes the cloud copy: nothing is left on the server, B keeps its local data
   b.on('dialog', (d) => d.accept());
   await b.locator('.topbar [aria-haspopup="dialog"]').click();
@@ -146,6 +149,17 @@ test('sign in on two devices, sync both ways, sign out, delete cloud data', asyn
   expect(env.DB.raw.prepare('SELECT count(*) AS n FROM users').get()).toEqual(expect.objectContaining({ n: 0 }));
   await b.keyboard.press('Escape');
   await expect(b.getByRole('checkbox').nth(5)).toBeChecked();
+
+  // A learns of it at its next sync: signed out (not "session expired"), keeps its records, and is not
+  // signed in again by itself, which would upload them all again
+  await a.locator('.topbar [aria-haspopup="dialog"]').click();
+  await a.getByRole('button', { name: '今すぐ同期' }).click();
+  await expect(a.locator('.toast').filter({ hasText: '別の端末でクラウドのデータが削除された' })).toBeVisible();
+  await expect(a.locator('.topbar .pill-btn')).toBeVisible();
+  expect(await a.evaluate(() => localStorage.getItem('nirvana:signedOut'))).not.toBeNull();
+  await a.keyboard.press('Escape');
+  await expect(a.getByRole('checkbox').nth(5)).toBeChecked();
+  expect(env.DB.raw.prepare('SELECT count(*) AS n FROM users').get()).toEqual(expect.objectContaining({ n: 0 }));
 
   await ctxA.close();
   await ctxB.close();

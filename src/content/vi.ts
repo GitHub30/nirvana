@@ -72,7 +72,7 @@ export const vi: Content = {
     heading: 'Quyền riêng tư',
     paragraphs: [
       'Các lần đánh dấu và danh sách mục được lưu trong trình duyệt (localStorage) trên thiết bị của bạn. Không có quảng cáo và không theo dõi phân tích truy cập.',
-      'Khi đăng nhập bằng Google, máy chủ (Cloudflare) chỉ lưu mã định danh tài khoản Google và ghi nhận của bạn để đồng bộ. Địa chỉ email và tên không được lưu trên máy chủ. Bạn có thể xóa dữ liệu trên đám mây bất cứ lúc nào trong phần Cài đặt. Dữ liệu đã xóa sẽ không ai đọc được nữa ngay lập tức, và phần còn lại trên máy chủ sẽ được tự động xóa (có thể mất vài ngày nếu dữ liệu nhiều).',
+      'Khi đăng nhập bằng Google, máy chủ (Cloudflare) chỉ lưu mã định danh tài khoản Google và ghi nhận của bạn để đồng bộ. Địa chỉ email và tên không được lưu trên máy chủ. Bạn có thể xóa dữ liệu trên đám mây bất cứ lúc nào trong phần Cài đặt. Dữ liệu đã xóa ngay lập tức không còn đọc được từ bất kỳ thiết bị hay tài khoản nào. Phần còn lại trên máy chủ sẽ được tự động xóa (có thể mất vài ngày hoặc lâu hơn nếu dữ liệu nhiều), và bản sao lưu của cơ sở dữ liệu (Cloudflare D1 Time Travel) giữ các trạng thái trước đó tối đa 30 ngày. Các thiết bị khác đang đăng nhập vẫn giữ bản sao của mình và sẽ bị đăng xuất.',
     ],
   },
   features: [

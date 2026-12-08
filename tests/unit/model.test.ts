@@ -194,6 +194,23 @@ describe('day totals', () => {
     expect(dayStat(m, TODAY, TODAY)).toEqual({ done: 2, total: 22, rate: 2 / 22 });
   });
 
+  it('a late undo puts the item back between its old neighbours when other items were moved to the top', () => {
+    const ids = (s: Store) => buildModel(s, ja).items.map((i) => i.id);
+    const last = (s: Store) => buildModel(s, ja).items.length - 1;
+    let s = fresh();
+    let undo = deleteItem(s, buildModel(s, ja), 'd02', TODAY)!;
+    moveItem(s, buildModel(s, ja), last(s), 0); // d22 to the top
+    expect(undoDelete(s, buildModel(s, ja), undo, TODAY)).toBe('restored');
+    expect(ids(s).slice(0, 4)).toEqual(['d22', 'd01', 'd02', 'd03']);
+
+    s = fresh();
+    undo = deleteItem(s, buildModel(s, ja), 'd03', TODAY)!;
+    moveItem(s, buildModel(s, ja), last(s), 0); // d22, then d21 to the top
+    moveItem(s, buildModel(s, ja), last(s), 0);
+    expect(undoDelete(s, buildModel(s, ja), undo, TODAY)).toBe('restored');
+    expect(ids(s).slice(0, 5)).toEqual(['d21', 'd22', 'd01', 'd02', 'd03']);
+  });
+
   it('a late undo keeps what changed since: moves, other undos, and an item restored elsewhere', () => {
     const ids = (s: Store) => buildModel(s, ja).items.map((i) => i.id);
     // moved after the deletion: the move stays, the item goes back to the top

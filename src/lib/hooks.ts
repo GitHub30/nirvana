@@ -9,7 +9,8 @@ export function useSubscription(subscribe: (fn: () => void) => () => void): numb
 
 export interface ToastAction {
   label: string;
-  run: () => void;
+  /** false: the toast stays (the action could not be done yet) */
+  run: () => boolean | void;
 }
 
 export interface Toast {
@@ -32,6 +33,7 @@ export interface ToastOptions {
 }
 
 let toastSeq = 0;
+const MAX_TOASTS = 3;
 
 export function useToasts() {
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -58,7 +60,15 @@ export function useToasts() {
       const id = ++toastSeq;
       // A toast with an action (undo) stays until used or dismissed: no time limit on the action (WCAG 2.2.1).
       const { duration = opts.action ? 0 : 4000, ...rest } = opts;
-      setToasts((ts) => [...ts.slice(-2), { id, message, duration, ...rest }]);
+      setToasts((ts) => {
+        const next = [...ts, { id, message, duration, ...rest }];
+        // too many: plain messages go first, the oldest first; an offer (undo) only when there are only offers
+        while (next.length > MAX_TOASTS) {
+          const plain = next.findIndex((t) => !t.action);
+          next.splice(plain >= 0 && plain < next.length - 1 ? plain : 0, 1);
+        }
+        return next;
+      });
       arm(id, duration);
       return id;
     },

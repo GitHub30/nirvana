@@ -176,7 +176,7 @@ describe('Store', () => {
     const storage = new Full();
     const s = new Store(storage);
     const errors: unknown[] = [];
-    s.onError = (e) => errors.push(e);
+    s.onError = (e) => void errors.push(e);
     s.load();
     s.set('n:2026-12-06', 3);
     expect(s.flush()).toBe(false);
@@ -201,7 +201,7 @@ describe('Store', () => {
     const storage = new Full();
     const s = new Store(storage);
     const errors: unknown[] = [];
-    s.onError = (e) => errors.push(e);
+    s.onError = (e) => void errors.push(e);
     s.load();
     s.applyRemote([['c:2026-12-05:d01', 1, 1000]]);
     expect(s.flush()).toBe(false);
@@ -226,6 +226,34 @@ describe('Store', () => {
     s.applyRemote([['c:2026-12-05:d03', 1, 1000]]);
     expect(s.flush()).toBe(false);
     expect(errors).toHaveLength(4);
+  });
+
+  it('a failure the app did not show (it shows one a minute) is reported again at the next failure', () => {
+    class Full extends MemoryStorage {
+      override setItem(key: string, value: string): void {
+        if (key === STORAGE_KEY) throw new DOMException('quota', 'QuotaExceededError');
+        super.setItem(key, value);
+      }
+    }
+    const s = new Store(new Full());
+    const shown: boolean[] = [];
+    let show = true;
+    s.onError = () => {
+      shown.push(show);
+      return show;
+    };
+    s.load();
+    s.set('n:2026-12-06', 3);
+    expect(s.flush()).toBe(false);
+    // a new edit within the minute: reported, but not shown
+    show = false;
+    s.set('n:2026-12-06', 4);
+    expect(s.flush()).toBe(false);
+    // the minute is over: the next retry reports it again, and it is shown
+    show = true;
+    expect(s.flush()).toBe(false);
+    expect(s.flush()).toBe(false);
+    expect(shown).toEqual([true, false, true]);
   });
 
   it('notifies subscribers', () => {

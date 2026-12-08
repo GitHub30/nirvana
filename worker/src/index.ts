@@ -158,7 +158,10 @@ async function authenticate(req: Request, env: Env, nowMs: number): Promise<Sess
 /** The account of a live session: not deleted since the token was issued, not signed out. */
 async function authorize(env: Env, claims: SessionClaims): Promise<User> {
   const user = await getUser(env.DB, claims.sub, claims.sid);
-  if (!user || user.gen !== claims.gen || user.revoked) throw new HttpError(401, 'unauthorized');
+  // deleted (and maybe created again) since the session began: said apart from a session that ended, so
+  // the other devices of the account do not sign in again by themselves (only the session's holder sees it)
+  if (!user || user.gen !== claims.gen) throw new HttpError(401, 'account_deleted');
+  if (user.revoked) throw new HttpError(401, 'unauthorized');
   return user;
 }
 

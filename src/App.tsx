@@ -129,7 +129,14 @@ export function App({ lang, store, ssr = false, earlyTicks = [] }: AppProps) {
               sessionRef.current = s;
               setSession(s);
             },
-            onUnauthorized: () => {
+            onUnauthorized: (code) => {
+              if (code === 'account_deleted') {
+                // deleted on another device: not signed in again by itself (that would upload everything again)
+                sync?.stop(true);
+                signOutLocal('deleted');
+                show(dict.cloudDeletedElsewhere, { duration: 12_000 });
+                return;
+              }
               sync?.stop(false);
               signOutLocal('expired');
               show(dict.sessionExpired);
@@ -160,9 +167,10 @@ export function App({ lang, store, ssr = false, earlyTicks = [] }: AppProps) {
   useEffect(() => {
     let last = 0;
     store.onError = () => {
-      if (Date.now() - last < 60_000) return;
+      if (Date.now() - last < 60_000) return false; // not shown: the store reports the next failure again
       last = Date.now();
       show(dict.saveFailed, { duration: 8000 });
+      return true;
     };
     return () => {
       store.onError = () => {};
@@ -426,9 +434,13 @@ export function App({ lang, store, ssr = false, earlyTicks = [] }: AppProps) {
           label: dict.undo,
           run: () => {
             const fromToast = !!document.activeElement?.closest('.toasts');
-            if (undoDelete(store, buildModel(store, dict), undo, todayKey()) === 'full') show(fmt(dict.maxItems, { n: MAX_ITEMS }));
-            // the toast and its focused button go away: continue on the restored item (or <main> in the history view)
-            if (fromToast)
+            if (undoDelete(store, buildModel(store, dict), undo, todayKey()) === 'full') {
+              show(fmt(dict.maxItems, { n: MAX_ITEMS }));
+              return false; // the offer stays: it can be used once there is room
+            }
+            // the toast and its focused button go away: continue on the restored item (or <main> in the history
+            // view); over the settings sheet the page is inert, and the toasts put focus back themselves
+            if (fromToast && !sheetOpenRef.current)
               requestAnimationFrame(() =>
                 (
                   document.querySelector<HTMLElement>(`#panel-check:not([hidden]) [data-id="${undo.id}"] :is(.item-edit, .check-input)`) ??
@@ -536,17 +548,22 @@ export function App({ lang, store, ssr = false, earlyTicks = [] }: AppProps) {
     if (!s || !confirm(dict.deleteCloudConfirm)) return;
     try {
       await deleteCloudData(s.token);
-      // no account has this device's records now: the next sign-in sends them all (sync.start)
+      // the account no longer has this device's records: the next sign-in to it sends them all (sync.stop),
+      // and signing in with another account asks before merging them into it
       sync?.stop(true);
-      store.markAllDirty();
       signOutLocal('deleted');
       show(dict.deleteCloudDone);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) {
+      if (e instanceof ApiError && e.status === 401 && e.code === 'account_deleted') {
+        // already deleted (on another device): done all the same
+        sync?.stop(true);
+        signOutLocal('deleted');
+        show(dict.deleteCloudDone);
+      } else if (e instanceof ApiError && e.status === 401) {
         sync?.stop(false);
         signOutLocal('expired');
         show(dict.sessionExpired);
-      } else show(dict.syncError);
+      } else show(dict.deleteCloudFailed);
     }
   };
 

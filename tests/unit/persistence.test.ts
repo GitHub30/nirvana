@@ -50,11 +50,13 @@ function server(m: Awaited<ReturnType<typeof load>>) {
   const env = { DB: m.d1.createTestD1(), SESSION_SECRET: SECRET, GOOGLE_CLIENT_ID: 'x', ALLOWED_ORIGINS: '' } as Parameters<typeof m.worker.handle>[1] & {
     DB: ReturnType<typeof m.d1.createTestD1>;
   };
-  const state = { refuse: null as null | 'offline' | 'rate_limited' };
+  /** pushed: records sent to /api/sync so far */
+  const state = { refuse: null as null | 'offline' | 'rate_limited', pushed: 0 };
   vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     if (!url.startsWith(m.API_BASE)) throw new Error(`unexpected fetch ${url}`);
     if (state.refuse === 'offline') throw new TypeError('Failed to fetch');
+    if (url.endsWith('/api/sync') && typeof init?.body === 'string') state.pushed += (JSON.parse(init.body) as { changes: unknown[] }).changes.length;
     env.RATE_LIMITER = state.refuse === 'rate_limited' ? { limit: async () => ({ success: false }) } : undefined;
     return m.worker.handle(new Request(url, init), env, Date.now());
   });
@@ -230,16 +232,39 @@ describe('a device whose storage is full', () => {
     const res = await m.worker.handle(new Request(`${m.API_BASE}/api/account`, { method: 'DELETE', headers: { Authorization: `Bearer ${sess.token}` } }), env, Date.now());
     expect(res.status).toBe(200);
     dev.engine.stop(true);
-    dev.store.markAllDirty();
     vi.advanceTimersByTime(250);
 
-    // after a reload, signing in again creates the account again
+    // after a reload, signing in again creates the account again (the device still knows which account
+    // its records came from: signing in with another one asks first)
     dev = boot(() => sess);
     expect(dev.store.hasDirty()).toBe(false);
+    expect(dev.engine.lastSub).toBe('u1');
     sess = await signIn('u1');
     dev.engine.start(sess);
     await dev.engine.syncNow();
     expect(inCloud('u1', 'i:d01')).toBe('{"t":"mine"}');
+  });
+
+  it('a device whose account was deleted on another device is told so, not that its session ended', async () => {
+    const m = await load();
+    const { env } = server(m);
+    const { signIn, boot } = fullDevice(m, env);
+    const sess = await signIn('u1');
+    const codes: string[] = [];
+    const store = new m.Store(mem);
+    store.load();
+    const engine = new m.SyncEngine(store, { getSession: () => sess, onSession: () => {}, onUnauthorized: (c) => void codes.push(c) });
+    store.set('i:d01', { t: 'mine' });
+    engine.start(sess);
+    await engine.syncNow();
+    // the other device deletes the cloud data
+    const other = await signIn('u1');
+    const res = await m.worker.handle(new Request(`${m.API_BASE}/api/account`, { method: 'DELETE', headers: { Authorization: `Bearer ${other.token}` } }), env, Date.now());
+    expect(res.status).toBe(200);
+    store.set('i:d01', { t: 'changed' });
+    await engine.syncNow();
+    expect(codes).toEqual(['account_deleted']);
+    void boot;
   });
 
   it('switching accounts while the storage is full: the other account gets everything even if the first upload is interrupted', async () => {
@@ -273,12 +298,30 @@ describe('a device whose storage is full', () => {
     dev.engine.start(sess);
     await dev.engine.syncNow();
     expect(inCloud('u2', 'i:d01')).toBe('{"t":"mine"}');
-    // with room again, what is left to send is on disk with the store, and the marker is dropped
+    // everything has reached u2, though the store still cannot be saved: a reload does not send it all again
+    expect(JSON.parse(mem.getItem(m.PREF_SYNC)!)).not.toHaveProperty('resend');
+    const pushes = state.pushed;
+    dev = boot(() => sess);
+    expect(dev.engine.hasPending()).toBe(false);
+    dev.engine.start(sess);
+    await dev.engine.syncNow();
+    expect(state.pushed).toBe(pushes);
+
+    // with room again, what is left to send is on disk with the store
     disk.full = false;
     dev.store.set('n:2026-12-06', 22);
+    dev.engine.stop(false);
+    vi.advanceTimersByTime(250);
+    const loaded = new m.Store(mem);
+    loaded.load();
+    expect(new m.SyncEngine(loaded, { getSession: () => sess, onSession: () => {}, onUnauthorized: () => {} }).hasPending()).toBe(true);
+    dev = boot(() => sess);
+    dev.engine.start(sess);
     await dev.engine.syncNow();
-    expect(JSON.parse(mem.getItem(m.PREF_SYNC)!)).not.toHaveProperty('resend');
-    expect(new m.SyncEngine(new m.Store(mem), { getSession: () => sess, onSession: () => {}, onUnauthorized: () => {} }).hasPending()).toBe(false);
+    expect(inCloud('u2', 'n:2026-12-06')).toBe('22');
+    const after = new m.Store(mem);
+    after.load();
+    expect(new m.SyncEngine(after, { getSession: () => sess, onSession: () => {}, onUnauthorized: () => {} }).hasPending()).toBe(false);
   });
 
   it('storage that is already full when the app starts is still read, and saving says it failed', async () => {
@@ -294,7 +337,7 @@ describe('a device whose storage is full', () => {
     expect(m.auth.loadSession()?.sub).toBe('u1');
     const store = new m.Store(m.storage.storage);
     const errors: unknown[] = [];
-    store.onError = (e) => errors.push(e);
+    store.onError = (e) => void errors.push(e);
     store.load();
     expect(store.get('i:d01')).toEqual({ t: 'saved earlier' });
     store.set('i:d01', { t: 'changed' });

@@ -90,7 +90,8 @@ export interface SyncHooks {
   getSession(): Session | null;
   onSession(session: Session): void;
   /** the server rejected the session (expired / revoked) */
-  onUnauthorized(): void;
+  /** `code`: 'account_deleted' when the account was deleted (on another device) since this session began */
+  onUnauthorized(code: string): void;
 }
 
 function isCursor(c: unknown): c is Cursor {
@@ -163,6 +164,14 @@ export class SyncEngine {
     if (onDisk) writeJson(PREF_SYNC, p);
   }
 
+  private dropResendOnDisk(next: Persisted): void {
+    const disk = readJson<Persisted>(PREF_SYNC);
+    if (!disk?.resend || disk.sub !== next.sub) return;
+    delete disk.resend;
+    if (next.epoch !== undefined) disk.epoch = next.epoch;
+    writeJson(PREF_SYNC, disk);
+  }
+
   /** Drops whatever is in flight: its response must not touch the new state. */
   private cancel(): void {
     this.generation++;
@@ -183,17 +192,25 @@ export class SyncEngine {
       this.store.markAllDirty();
       const offset = this.persisted?.offset;
       this.save({ sub: session.sub, cursor: [0, ''], lastSync: null, resend: true, ...(offset !== undefined ? { offset } : {}) });
-    }
+    } else if (this.persisted.resend) this.resendAll = true; // the cloud copy was deleted (stop(true))
     this.state = { status: 'idle', lastSync: this.persisted!.lastSync };
     this.failures = 0;
     for (const fn of this.listeners) fn();
     void this.syncNow();
   }
 
-  /** Called on sign-out / cloud deletion. */
+  /**
+   * Called on sign-out / cloud deletion. `forget`: the account no longer has this device's records. The
+   * account is still remembered (signing in with another one asks before merging into it), and the next
+   * sign-in to it sends everything from an empty cursor.
+   */
   stop(forget: boolean): void {
     this.cancel();
-    if (forget) this.save(null);
+    const p = this.persisted;
+    if (forget) {
+      this.resendAll = false;
+      this.save(p ? { sub: p.sub, cursor: [0, ''], lastSync: null, resend: true, ...(p.offset !== undefined ? { offset: p.offset } : {}) } : null);
+    }
     this.set('off', null);
   }
 
@@ -289,7 +306,9 @@ export class SyncEngine {
         });
         if (!live()) return;
         if (res.status === 401) {
-          this.hooks.onUnauthorized();
+          const err = (await res.json().catch(() => null)) as { error?: unknown } | null;
+          if (!live()) return;
+          this.hooks.onUnauthorized(typeof err?.error === 'string' ? err.error : 'unauthorized');
           return;
         }
         const data = (await res.json().catch(() => null)) as SyncResponse | { error?: string; quotaResetAt?: unknown } | null;
@@ -340,7 +359,11 @@ export class SyncEngine {
 
         this.store.applyRemote(data.changes);
         // the pulled data must be on disk before the cursor that says this device has it (see `persisted`)
-        this.save(next, !this.store.pendingSave || this.store.flush());
+        const onDisk = !this.store.pendingSave || this.store.flush();
+        this.save(next, onDisk);
+        // the store cannot be saved, but everything this tab has (all that is on disk, and more) has reached
+        // the account: a reload need not send it all again (the cursor on disk still pulls what the disk lacks)
+        if (!onDisk && !this.store.hasDirty()) this.dropResendOnDisk(next);
         if (data.token && typeof data.exp === 'number') this.hooks.onSession({ ...session, token: data.token, exp: data.exp });
         const blocked = (next.pausedUntil ?? 0) > this.store.now();
         if (!data.more && (blocked || !this.store.hasDirty(this.held(next)))) {

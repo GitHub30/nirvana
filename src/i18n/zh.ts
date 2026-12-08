@@ -103,6 +103,8 @@ export const zh: Dict = {
   deleteCloud: '删除云端数据',
   deleteCloudConfirm: '将删除云端保存的所有记录并退出登录。本设备上的记录会保留。确定吗？',
   deleteCloudDone: '已删除云端数据',
+  deleteCloudFailed: '无法删除云端数据，请重试。',
+  cloudDeletedElsewhere: '云端数据已在其他设备上删除，因此已退出登录。此设备上的记录仍然保留。',
   appearance: '外观',
   fullscreen: '全屏显示',
   exitFullscreen: '退出全屏',

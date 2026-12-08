@@ -22,7 +22,8 @@ interface Persisted {
   e: PersistedEntry[];
 }
 
-export type StoreErrorHandler = (error: unknown) => void;
+/** Returns false when the error was not shown to the user: the next failure is reported again. */
+export type StoreErrorHandler = (error: unknown) => boolean | void;
 
 /**
  * Local-first key/value store persisted to localStorage.
@@ -50,6 +51,7 @@ export class Store {
   /** local edits so far (own changes, imports): a save that keeps failing is reported again only after a new one */
   private edits = 0;
   private reportedEdits = -1;
+  private unshown = false;
 
   constructor(private storage: Storage | null) {}
 
@@ -289,16 +291,18 @@ export class Store {
     } catch (e) {
       // reported when saving starts to fail, then only when a new local edit cannot be saved either:
       // retrying the same data (every sync does) stays quiet
-      const report = !this.saveFailed || this.edits !== this.reportedEdits;
+      // (a report the handler did not show is made again at the next failure)
+      const report = !this.saveFailed || this.edits !== this.reportedEdits || this.unshown;
       this.saveFailed = true;
       if (report) {
         this.reportedEdits = this.edits;
-        this.onError(e);
+        this.unshown = this.onError(e) === false;
       }
       return false;
     }
     this.lastRaw = json;
     this.saveFailed = false;
+    this.unshown = false;
     return true;
   }
 

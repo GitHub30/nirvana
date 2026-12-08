@@ -103,6 +103,8 @@ export const ko: Dict = {
   deleteCloud: '클라우드 데이터 삭제',
   deleteCloudConfirm: '클라우드에 저장된 모든 기록을 삭제하고 로그아웃합니다. 이 기기의 기록은 남습니다. 계속할까요?',
   deleteCloudDone: '클라우드 데이터를 삭제했습니다',
+  deleteCloudFailed: '클라우드 데이터를 삭제하지 못했습니다. 다시 시도해 주세요.',
+  cloudDeletedElsewhere: '다른 기기에서 클라우드 데이터가 삭제되어 로그아웃되었습니다. 이 기기의 기록은 그대로 남아 있습니다.',
   appearance: '화면',
   fullscreen: '전체 화면',
   exitFullscreen: '전체 화면 종료',

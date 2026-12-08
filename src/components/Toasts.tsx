@@ -28,15 +28,26 @@ export function Toasts({ dict, toasts, onDismiss, onHold }: ToastsProps) {
   // a control focused while the stack grew (a deletion focuses the next item) is moved clear of it
   useHeightVar(ref, '--toasts-h', revealFocus);
 
-  const dismiss = (id: number, toast: HTMLElement) => {
+  /** Removes a toast; if it had focus, focus goes back where it came from (in the sheet, when it is open). */
+  const dismiss = (id: number, toast: HTMLElement, keyboard: boolean) => {
     const hadFocus = toast.contains(document.activeElement);
     onDismiss(id);
     if (!hadFocus) return;
-    // the toast and its focused button go away: focus goes back where it came from, never to <body>
     requestAnimationFrame(() => {
+      // (an action can have moved focus on already)
       if (document.activeElement && document.activeElement !== document.body) return;
+      const stack = ref.current;
+      // while the modal sheet is open, the rest of the page is inert: focus stays in the sheet
+      const dialog = stack?.closest('dialog') ?? null;
       const back = cameFrom.current;
-      (back?.isConnected && !ref.current?.contains(back) ? back : document.getElementById('main'))?.focus();
+      const target =
+        back?.isConnected && !stack?.contains(back) && (!dialog || dialog.contains(back))
+          ? back
+          : dialog
+            ? dialog.querySelector<HTMLElement>('.sheet-head button')
+            : document.getElementById('main');
+      // a click or tap does not scroll the page back to it
+      target?.focus({ preventScroll: !keyboard });
     });
   };
 
@@ -68,9 +79,10 @@ export function Toasts({ dict, toasts, onDismiss, onHold }: ToastsProps) {
             <button
               type="button"
               class="toast-action"
-              onClick={() => {
-                t.action!.run();
-                onDismiss(t.id);
+              onClick={(e) => {
+                const toast = e.currentTarget.closest<HTMLElement>('.toast')!;
+                if (t.action!.run() === false) return;
+                dismiss(t.id, toast, e.detail === 0);
               }}
             >
               {t.action.label}
@@ -80,7 +92,7 @@ export function Toasts({ dict, toasts, onDismiss, onHold }: ToastsProps) {
             type="button"
             class="toast-close"
             aria-label={t.dismissLabel ?? dict.dismiss}
-            onClick={(e) => dismiss(t.id, e.currentTarget.closest<HTMLElement>('.toast')!)}
+            onClick={(e) => dismiss(t.id, e.currentTarget.closest<HTMLElement>('.toast')!, e.detail === 0)}
           >
             <IconX size={16} />
           </button>

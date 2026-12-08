@@ -141,6 +141,8 @@ test('a returning visitor’s box ticked before the app has loaded is kept, unle
     await route.continue();
   });
   await page.goto('/nirvana/', { waitUntil: 'commit' });
+  // the browser does not restore ticks into the prerendered boxes (history, tab restore): only real ticks count
+  await expect(page.locator('#panel-check .check-input').first()).toHaveAttribute('autocomplete', 'off');
   // the prerendered list (default texts) is shown after a moment
   await expect(page.locator('label.check').first()).toBeVisible({ timeout: 10_000 });
   await page.locator('label.check').nth(0).click();
@@ -554,10 +556,53 @@ test.describe('messages that stay until they are closed (undo, update)', () => {
     await page.keyboard.press('Enter');
     const next = page.getByRole('button', { name: /^Edit: Right Intention/ });
     await expect(next).toBeFocused();
-    await page.getByRole('button', { name: 'Dismiss' }).focus();
+    await page.locator('.toast', { hasText: 'Deleted' }).getByRole('button', { name: 'Dismiss' }).focus();
     await page.keyboard.press('Enter');
-    await expect(page.locator('.toast')).toHaveCount(0);
+    await expect(page.locator('.toast', { hasText: 'Deleted' })).toHaveCount(0);
     await expect(next).toBeFocused();
+  });
+
+  test('undo used over the settings sheet keeps focus in the sheet; other messages do not push the offer out', async ({ page }) => {
+    await page.goto('/nirvana/en/');
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    await page.getByRole('button', { name: /^Delete: Right View/ }).click();
+    await page.locator('.topbar [aria-haspopup="dialog"]').click();
+    const sheet = page.locator('dialog.sheet');
+    await expect(sheet).toBeVisible();
+    // three more messages: the plain ones make room for each other, the undo offer stays
+    for (let i = 0; i < 3; i++) {
+      await sheet.locator('input[type=file]').setInputFiles({ name: `n${i}.txt`, mimeType: 'text/plain', buffer: Buffer.from(`not a backup ${i}`) });
+    }
+    await expect(sheet.locator('.toast')).toHaveCount(3);
+    const undo = sheet.getByRole('button', { name: 'Undo' });
+    await undo.focus();
+    await page.keyboard.press('Enter');
+    await expect(undo).toHaveCount(0);
+    await expect.poll(() => page.evaluate(() => !!document.activeElement?.closest('dialog.sheet'))).toBe(true);
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('button', { name: /^Edit: Right View/ })).toBeVisible();
+  });
+
+  test('an undo refused because the list is full stays, and works once there is room', async ({ page }) => {
+    await page.addInitScript(() => {
+      if (localStorage.getItem('nirvana:v1:kv')) return;
+      const ids = Array.from({ length: 300 }, (_, i) => `x${String(i).padStart(3, '0')}`);
+      const e: [string, unknown, number, number][] = [['o', ids, 1, 0], ...ids.map((id): [string, unknown, number, number] => [`i:${id}`, { t: `Item ${id}` }, 1, 0])];
+      localStorage.setItem('nirvana:v1:kv', JSON.stringify({ v: 1, e }));
+    });
+    await page.goto('/nirvana/en/');
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    await page.getByRole('button', { name: 'Delete: Item x000' }).click();
+    await page.locator('#add-input').fill('Something new');
+    await page.locator('#add-input').press('Enter');
+    await expect(page.getByRole('button', { name: 'Edit: Something new' })).toHaveCount(1);
+    const offer = page.locator('.toast', { hasText: 'Deleted' });
+    await offer.getByRole('button', { name: 'Undo' }).click();
+    await expect(page.locator('.toast-msg', { hasText: 'up to 300 items' })).toBeVisible();
+    await expect(offer).toHaveCount(1);
+    await page.getByRole('button', { name: 'Delete: Something new' }).click();
+    await offer.first().getByRole('button', { name: 'Undo' }).click();
+    await expect(page.getByRole('button', { name: 'Edit: Item x000' })).toHaveCount(1);
   });
 
   test('a message raised from the settings sheet is shown over it, where screen readers can reach it', async ({ page }) => {

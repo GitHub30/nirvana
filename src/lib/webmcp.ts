@@ -202,7 +202,7 @@ export function agentTools(host: AgentHost): AgentTool[] {
       {
         name: 'delete_item',
         title: 'Delete an item',
-        description: 'Remove an item from the checklist. Past checks stay in the history, and the app shows the user a notice with an Undo button until they use or close it.',
+        description: 'Remove an item from the checklist. Past checks stay in the history, and the app shows the user a notice with an Undo button until they use or close it (it keeps the three most recent notices, so after more deletions in a row only the latest ones can be undone).',
         inputSchema: { type: 'object', properties: { item: ITEM_PARAM }, required: ['item'], additionalProperties: false },
         annotations: { consequentialHint: true },
       },

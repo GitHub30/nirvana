@@ -129,6 +129,9 @@ export interface Dict {
   deleteCloud: string;
   deleteCloudConfirm: string;
   deleteCloudDone: string;
+  deleteCloudFailed: string;
+  /** signed out because the cloud data was deleted on another device */
+  cloudDeletedElsewhere: string;
   appearance: string;
   fullscreen: string;
   exitFullscreen: string;

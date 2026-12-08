@@ -606,7 +606,7 @@ describe('API', () => {
     expect((await sync(env, a.token, null, [['c:2026-12-06:d01', 1, NOW]])).body.deferred).toEqual(['c:2026-12-06:d01']);
     const used = Number(userRow(env).quota_used);
     expect((await logout(a.token)).status).toBe(200);
-    expect((await sync(env, a.token, null, [])).status).toBe(401);
+    expect(await sync(env, a.token, null, [])).toMatchObject({ status: 401, body: { error: 'unauthorized' } });
     expect(Number(userRow(env).quota_used)).toBe(used + 3);
 
     // someone syncs with the account as fast as the limit allows
@@ -737,7 +737,8 @@ describe('API', () => {
     expect(JSON.stringify(env.DB.raw.prepare('SELECT * FROM kv LIMIT 5').all())).not.toContain('big');
 
     expect((await handle(req('DELETE', '/api/account', undefined, { Authorization: `Bearer ${a.token}` }), env, NOW)).status).toBe(200);
-    expect((await sync(env, a.token, null, [])).status).toBe(401);
+    // told apart from a session that ended: the other devices of the account are not signed in again by themselves
+    expect(await sync(env, a.token, null, [])).toMatchObject({ status: 401, body: { error: 'account_deleted' } });
     expect(count(env, 'kv WHERE owner = ?', old.owner)).toBe(4000 - DELETE_AT_ONCE);
     expect(env.DB.raw.prepare('SELECT owner, since FROM purge').all()).toEqual([{ owner: old.owner, since: NOW }]);
 
